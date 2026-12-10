@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from hibana.engine.config import REASONING_EFFORTS
+from hibana.engine.config import REASONING_EFFORTS, former_names
 
 
 CHECKOUT = Path(__file__).resolve().parents[2]  # the repository root when hibana is installed editable
@@ -367,12 +367,13 @@ LEGACY_PREFIX = "SHARAR_"  # the settings' former names, still read
 
 
 def legacy_names(values) -> dict[str, str]:
-    """`values` with each former SHARAR_X read as HIBANA_X, unless HIBANA_X is set itself."""
+    """`values` with each former SHARAR_X read as HIBANA_X, unless HIBANA_X is set itself, and the renamed settings
+    (engine.config.FORMER_NAMES) read under their new names."""
     out = dict(values)
     for k, v in values.items():
         if k.startswith(LEGACY_PREFIX):
             out.setdefault("HIBANA_" + k.removeprefix(LEGACY_PREFIX), v)
-    return out
+    return dict(former_names(out))
 
 
 def former(new: Path, old: Path) -> Path:
@@ -479,7 +480,7 @@ class Settings:
             env["HIBANA_W3_WARNING"] = "; ".join(self.warnings)
         if self.ssd is not None:
             env["HIBANA_SSD_DIR"] = str(self.ssd)
-        elif self.parallel_draft and env.get("HIBANA_DRAFT_PAGES") != "0":  # the draft pages' file sits there with the tier off too: this target's own
+        elif self.parallel_draft and env.get("HIBANA_HIDRAFT") != "0":  # the draft pages' file sits there with the tier off too: this target's own
             env["HIBANA_SSD_DIR"] = str(Path(self.values.get("HIBANA_SSD_DIR") or self.results / "ssd" / self.target))
         return env
 

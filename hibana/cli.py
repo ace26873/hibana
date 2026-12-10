@@ -25,6 +25,7 @@ import os
 import sys
 from pathlib import Path
 
+from hibana.engine.config import FORMER_NAMES
 from hibana.launch.settings import LEGACY_PREFIX, PROFILE_NAMES, TARGET_CHOICES, legacy_names
 
 PROFILE_HELP = {"exact": "the target's own distribution: exact acceptance, no lossy weight copies (benchmarks)",
@@ -262,7 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if any(k.startswith(LEGACY_PREFIX) for k in os.environ):
+    if any(k.startswith(LEGACY_PREFIX) or k in FORMER_NAMES for k in os.environ):
         # the settings' former names: read as HIBANA_*, here and in every process this one starts
         os.environ.update(legacy_names(os.environ))
     parser = build_parser()
