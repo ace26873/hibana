@@ -308,6 +308,8 @@ Traces are off unless asked for (`hibana serve --traces`, or `HIBANA_TRACES` nam
 request is then appended as one JSON line: prompt and output token IDs, sampling parameters, the cached prefix length
 and, for speculative requests, every verification round with the accepted count, the draft's proposals, the target's
 argmax rows (sampled rows keep only the correction token) and the offsets accepted under the relaxed rule (`rx`).
+`reason` says how the request ended: `stop`, `length`, `tool_calls` (the reply holds a tool call), `disconnected`
+(the client went away) or `cancelled` (the server stopped it).
 They measure speculation on real traffic, such as acceptance by draft depth. No text or client metadata is stored.
 Files rotate at 64 MiB, and the oldest file is deleted above the cap (32 GiB by default). Writing happens on a
 separate thread and never blocks the engine; a full queue or disk counts as `dropped` in `/get_server_info` under

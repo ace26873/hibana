@@ -134,7 +134,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             async for event in events:
                 yield event
         finally:
-            engine.cancel(ticket)
+            engine.cancel(ticket, "disconnected")  # a no-op once the request finished
 
     async def _collect(ticket: Ticket, detok: Detokenizer, http: HttpRequest | None) -> tuple[list[int], str, str]:
         """Drain a ticket to completion. Returns (ids, text, finish_reason)."""
@@ -142,7 +142,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         reason = ""
         while True:
             if http is not None and await http.is_disconnected():
-                engine.cancel(ticket)
+                engine.cancel(ticket, "disconnected")
                 return ids, detok.text, "cancelled"
             try:
                 new, finished, reason = await asyncio.wait_for(ticket.queue.get(), timeout=0.5)
@@ -156,7 +156,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             ids += new
             detok.update(ids)
             if detok.stopped:
-                engine.cancel(ticket)
+                engine.cancel(ticket, "stop")
                 return ids, detok.text, "stop"
             if finished:
                 return ids, detok.text, reason
@@ -198,7 +198,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         buffered_tool = ""
         while True:
             if await http.is_disconnected():
-                engine.cancel(ticket)
+                engine.cancel(ticket, "disconnected")
                 return
             try:
                 new, finished, reason = await asyncio.wait_for(ticket.queue.get(), timeout=0.5)
@@ -209,7 +209,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             out += new
             delta_text = detok.update(out)
             if detok.stopped:
-                engine.cancel(ticket)
+                engine.cancel(ticket, "stop")
                 finished, reason = True, "stop"
             r_delta, c_delta = rp.feed(delta_text)
             if finished:
@@ -339,7 +339,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                 out: list[int] = []
                 while True:
                     if await http.is_disconnected():
-                        engine.cancel(ticket)
+                        engine.cancel(ticket, "disconnected")
                         break
                     try:
                         new, finished, reason = await asyncio.wait_for(ticket.queue.get(), timeout=0.5)
@@ -351,7 +351,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                     out += new
                     detok.update(out)
                     if detok.stopped:
-                        engine.cancel(ticket)
+                        engine.cancel(ticket, "stop")
                         finished, reason = True, "stop"
                     yield f"data: {json.dumps({'text': detok.text, 'output_ids': out, 'meta_info': meta(len(out), reason if finished else None)})}\n\n"
                     if finished:
@@ -394,7 +394,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                 sent_prompt_ids = False
                 while True:
                     if await http.is_disconnected():
-                        engine.cancel(ticket)
+                        engine.cancel(ticket, "disconnected")
                         break
                     try:
                         new, finished, reason = await asyncio.wait_for(ticket.queue.get(), timeout=0.5)
@@ -406,7 +406,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                     out += new
                     delta = detok.update(out)
                     if detok.stopped:
-                        engine.cancel(ticket)
+                        engine.cancel(ticket, "stop")
                         finished, reason = True, "stop"
                     chunk = {"id": cid, "object": "text_completion", "created": created, "model": response_model,
                              "choices": [{"index": 0, "text": delta, "finish_reason": reason if finished else None}]}
@@ -903,7 +903,8 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
     if traces:
         from hibana.engine.traces import TraceSink
 
-        sink = TraceSink(traces, max_bytes=traces_max_mib * 2**20)
+        call = tok.encode(TOOL_CALL_START)
+        sink = TraceSink(traces, max_bytes=traces_max_mib * 2**20, tool_call_id=call[0] if len(call) == 1 else None)
         sched.sink = sink
         log(f"recording opt-in request traces under {sink.directory} (cap {traces_max_mib} MiB)")
     if current().w3_warning:

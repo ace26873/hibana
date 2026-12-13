@@ -482,7 +482,7 @@ def test_client_disconnect_cancels_the_request(stream):
                  'root_path': '', 'headers': [(b'content-type', b'application/json')],
                  'client': ('test', 1), 'server': ('test', 80)}
         await asyncio.wait_for(app(scope, receive, send), 5)
-        engine.cancel.assert_called_with(ticket)
+        engine.cancel.assert_called_with(ticket, "disconnected")
     asyncio.run(scenario())
 
 
