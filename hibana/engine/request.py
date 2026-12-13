@@ -20,6 +20,11 @@ class State(str, Enum):
     CANCELLED = "cancelled"
 
 
+# Finish reasons of a request that was cut short: by the server ("cancelled") or because its client went away. A
+# request cancelled because its text hit a stop string finishes with "stop", as the client is told.
+CANCEL_REASONS = ("cancelled", "disconnected")
+
+
 @dataclass(eq=False)
 class Request(RequestState):
     prompt_ids: list[int]
@@ -39,6 +44,7 @@ class Request(RequestState):
     finished: bool = False
     finish_reason: str = ""
     cancel_requested: bool = False
+    cancel_reason: str = "cancelled"  # the finish reason a cancelled request takes: CANCEL_REASONS, or "stop"
     t_arrival: float = field(default_factory=time.perf_counter)
     t_first_token: float = 0.0
     t_finish: float = 0.0
@@ -105,11 +111,12 @@ class Request(RequestState):
             return
         self.finished = True
         self.finish_reason = reason
-        self.state = State.CANCELLED if reason == "cancelled" else State.FINISHED
+        self.state = State.CANCELLED if reason in CANCEL_REASONS else State.FINISHED
         self.t_finish = time.perf_counter()
 
-    def cancel(self) -> None:
-        self.cancel_requested = True
+    def cancel(self, reason: str = "cancelled") -> None:
+        if not self.cancel_requested:  # the first reason holds
+            self.cancel_requested, self.cancel_reason = True, reason
 
     def new_tokens(self) -> list[int]:
         """Tokens produced since the last call (for streaming)."""
