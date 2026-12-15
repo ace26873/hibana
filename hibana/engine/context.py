@@ -95,7 +95,8 @@ class ForwardContext:
     # sparse-attention bookkeeping, model/flashnext/extras.py). None for a model without any.
     extras: object = None
     # When a dict, each Flash-Next-family MoE layer of an eager forward records the experts its rows were routed to (int32
-    # [rows, k]) under its layer index: what a trainer recomputes the layer with. Graph replays record nothing.
+    # [rows, k]) under its layer index: what a trainer recomputes the layer with; an id of num_experts or more names no
+    # expert (a slot the call's expert sharing left empty). Graph replays record nothing.
     routing: dict | None = None
 
     @property

@@ -288,16 +288,27 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
         # of amax / 6, after RoPE; SGLang round-trips them whenever its cache is not FP4),
         # the format and rounding of the NVFP4 pool
         p["HIBANA_KV_FORMAT"] = "nvfp4"
-        # greedy requests verify exactly: with Flash-Next's expert sharing (keep 4 at 12:64) the relaxed top-3 within
+        # greedy requests verify exactly (DFlash2 fast relaxes it below): with Flash-Next's expert sharing (keep 4 at 12:64) the relaxed top-3 within
         # 2.0 sent GSM8K answers (thinking) into a loop to the token cap and lowered MMLU-Pro; verified exactly,
         # sharing keeps both at exact's level with exact's answer lengths (docs/qwen4.md#profiles)
         p["HIBANA_ACCEPT_DEFAULT"] = "off"
+        if proposer == "dflash2":
+            # the PLE table in device memory: a verify block's rows are hashed and gathered on the GPU behind the draft,
+            # so the host launches verification without reading the drafts (model/flashnext/extras.py)
+            p["HIBANA_PLE_RESIDENT"] = "1"
         if proposer == "dflash2" and profile != "exact":
             # DFlash2 verifies a block of 8-10 rows: Flash-Next's 12 experts a request left a token under 2 of its 8 and
             # a JSON-schema reply ran into digits to its token cap; 24 a request (each token its top 4, 64 in all)
             # closed it as exact does, faster than no sharing and than MTP at one and four requests
             # (docs/qwen4.md#drafters)
             p.update(HIBANA_MOE_KEEP="4", HIBANA_MOE_BUDGET="24:64")
+        if proposer == "dflash2" and profile == "fast":
+            # up to 8 requests: five to eight verify 4 drafts, 40 rows, which `nvfp4_moe` still takes and where each
+            # token keeps its top 3 within the 64 shared experts (docs/qwen4.md#profiles)
+            p.update(HIBANA_MAX_BATCH="8", HIBANA_SPEC_DEPTHS="2:7,4:7,8:4")
+            # greedy requests take a draft within 0.5 of the target's top token among its top 2: the lossy gate keeps
+            # it at exact's level, where top-2 within 1.0 lost arithmetic answers to second-choice digits
+            p["HIBANA_ACCEPT_DEFAULT"] = "2:0.5"
         if profile == "throughput":
             # up to 128 requests, verifying 2 drafts from 16: faster than depth 3 from 16 to 128 requests, and than
             # depth 1 at 128
@@ -591,7 +602,11 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     _check(values.get("HIBANA_BOLT_EXPERTS", "b12x") in ("bf16", "fp8", "b12x"), "HIBANA_BOLT_EXPERTS must be bf16, fp8 or b12x")
     _check(values.get("HIBANA_DRAFT_HEAD", "fp8") in ("fp8", "w3", "w2"), "HIBANA_DRAFT_HEAD must be fp8, w3 or w2")
     _check(values.get("HIBANA_QSA_SPARSE_GRAPHS", "1") in ("0", "1"), "HIBANA_QSA_SPARSE_GRAPHS must be 0 or 1")
-    _check(values.get("HIBANA_PLE_RESIDENT", "auto") in ("auto", "0"), "HIBANA_PLE_RESIDENT must be auto or 0")
+    _check(values.get("HIBANA_PLE_RESIDENT", "auto") in ("auto", "0", "1"), "HIBANA_PLE_RESIDENT must be auto, 0 or 1")
+    # refused before any weight loads: of the Flash-Next family only Qwen4's load peak counts its whole table
+    # (model/qwen4/config.py), and Flash-Next's does not fit beside its experts on one Spark
+    _check(values.get("HIBANA_PLE_RESIDENT") != "1" or tp > 1 or name == "qwen4",
+           "HIBANA_PLE_RESIDENT=1 holds the whole PLE table on one Spark for Qwen4 only")
     ssm_states = SSM_STATES[TARGET_SETTINGS[name].get("recurrence", "gdn")]
     _check(values.get("HIBANA_SSM_STATE", "fp32") in ssm_states, "HIBANA_SSM_STATE must be " + ", ".join(ssm_states[:-1]) + " or " + ssm_states[-1])
     kv_format = values.get("HIBANA_KV_FORMAT", "fp8")

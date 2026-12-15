@@ -169,6 +169,9 @@ class FlashNext:
         # Vocabulary-parallel: each rank scores its rows of the vocabulary and `logits` gathers them.
         self.lm_head = TrunkLinear.load(w, ["lm_head.weight"], self.device, self.precision,
                                         ColumnParallel((div_even(target.vocab_size, tp.size),)))
+        stable = current().stable_numerics  # shape-stable numerics keep every call on the FP8-activation path
+        for _, lin in self.linears():  # decode and verify rows read the FP8 trunk with BF16 activations
+            lin.w8a16 = lin.scale is not None and not stable
         self.vision = tower.load(w, self.device, cfg, current().vision_max_pixels, log) if vision else None
         w.close()
         torch.cuda.synchronize()

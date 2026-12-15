@@ -4,7 +4,8 @@
 Each token reads 16 rows of a 320M-row FP8 table (8 heads for bigrams, 8 for trigrams; 160 bytes
 per row): hash(token, previous tokens) mod the head's vocabulary plus the head's offset. The table
 stays on the host as memory maps of the checkpoint's shards; the page cache holds the hot rows. On two Sparks
-each rank instead holds its half of the heads in device memory and the ranks all-gather the rows.
+each rank instead holds its half of the heads in device memory and the ranks all-gather the rows, and with
+HIBANA_PLE_RESIDENT=1 one Spark holds them all (Qwen4's DFlash2 profiles).
 The rows project to a key per residual stream and one value; a per-stream gate from the key and
 the stream's own norm scales the value, and a depth-wise causal convolution over time (kernel 4,
 dilation 3) adds a short-range mix. The convolution's nine-row window per sequence is per-slot
@@ -172,8 +173,13 @@ class PleTable:
         return out.reshape(*rows.shape, self.row_bytes)
 
 
+def resident_on(setting: str, tp_size: int) -> bool:
+    """HIBANA_PLE_RESIDENT: the table in device memory on two Sparks unless 0, on one only when 1."""
+    return setting == "1" or (tp_size > 1 and setting != "0")
+
+
 class ResidentRows:
-    """A tensor-parallel rank's share of the PLE heads in device memory. Rank r of n holds heads
+    """A tensor-parallel rank's share (on one Spark, all) of the PLE heads in device memory. Rank r of n holds heads
     [r * heads / n, (r + 1) * heads / n), whose rows are one contiguous region of the table (each head's vocabulary
     follows the last's): 23.8 GiB of the 47.7 on each of two Sparks. A forward's rows gather on the device and the
     ranks all-gather them, so every rank sees the bytes the host gather reads and nothing waits on the disk."""
@@ -222,6 +228,8 @@ class PleLayer:
         self.multipliers = w.get(f"{e}.layer_multipliers").to(torch.int64)  # host
         self.vocab_sizes = w.get(f"{e}.ngram_heads_vocab_sizes").to(torch.int64)
         self.offsets = w.get(f"{e}.ngram_heads_offsets").to(torch.int64)
+        # for a verify block hashed on the device: a per-call copy from host memory would wait for the GPU
+        self._device_consts = self._hash_consts(device)
         self.scale = w.get(f"{e}.ngram_embedding.weight_scale").float().reshape(()).to(device)
         self.table = PleTable(snap, w._map, f"{e}.ngram_embedding", shards=128)
         self.row_bytes = self.table.row_bytes
@@ -229,7 +237,7 @@ class PleLayer:
         from hibana.distributed import get_tp_info
         from hibana.engine.config import current
         tp = get_tp_info()
-        if tp.size > 1 and current().ple_resident != "0":
+        if resident_on(current().ple_resident, tp.size):
             self.resident = ResidentRows(self.table, self.offsets, self.vocab_sizes, tp.rank, tp.size, device)
         self.state_len = (self.kernel - 1) * self.ngram  # conv window rows kept per sequence
         self._scratch: torch.Tensor | None = None  # stand-alone (no pool) window
@@ -257,18 +265,22 @@ class PleLayer:
         int64 [N, heads]; the rows `ngram_ids` gives each token inside its sequence (a verification column)."""
         return self._hash(ids.to(torch.int64), histories[:, 1].to(torch.int64), histories[:, 0].to(torch.int64), eos)
 
+    def _hash_consts(self, device) -> tuple:
+        """The hash's multipliers, head vocabulary sizes and head offsets, on `device`."""
+        return tuple(t.to(device) for t in (self.multipliers, self.vocab_sizes, self.offsets))
+
     def _hash(self, cur: torch.Tensor, back1: torch.Tensor, back2: torch.Tensor, eos: int) -> torch.Tensor:
         if self.ngram != 3:
             raise NotImplementedError("the PLE hash is spelled out for 3-grams")
+        mult, sizes, offsets = self._hash_consts(cur.device) if cur.device.type == "cpu" else self._device_consts
         back2 = torch.where((back1 == eos) | (back2 == eos), torch.full_like(back2, eos), back2)
         shifted = [cur, back1, back2]
         blocks = []
-        for n in range(2, self.ngram + 1):
-            mix = shifted[0] * self.multipliers[0]
-            for pos in range(1, n):
-                mix = torch.bitwise_xor(mix, shifted[pos] * self.multipliers[pos])
+        mix = shifted[0] * mult[0]
+        for n in range(2, self.ngram + 1):  # each n-gram's mix extends the last one's, as `column_ids`
+            mix = torch.bitwise_xor(mix, shifted[n - 1] * mult[n - 1])
             lo, hi = (n - 2) * self.heads_per_ngram, (n - 1) * self.heads_per_ngram
-            blocks.append(torch.remainder(mix[:, None], self.vocab_sizes[lo:hi][None]) + self.offsets[lo:hi][None])
+            blocks.append(torch.remainder(mix[:, None], sizes[lo:hi][None]) + offsets[lo:hi][None])
         return torch.cat(blocks, dim=-1)
 
     def column_ids(self, cur: np.ndarray, back1: np.ndarray, back2: np.ndarray, eos: int) -> np.ndarray:

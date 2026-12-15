@@ -2,6 +2,8 @@
 """Trunk projections. The checkpoint ships them in BF16; the engine keeps an FP8 copy with one
 weight scale and quantizes activations per call (the draft's dynamic scheme), or the BF16
 matrix itself for parity runs. A 3-bit decode copy can be attached later like the draft's.
+Flash-Next's trunk (`w8a16`) keeps the activations of calls up to `inkling.QKV_ROWS` rows in
+BF16 instead (`small_rows`).
 
 HIBANA_TRUNK_KEEP_BF16=<regex> keeps the matching projections in BF16 (a diagnostic: which
 module's quantization moves the logits, `profiling/flashnext_quant.py`). Finer FP8 scales (per
@@ -19,6 +21,28 @@ from hibana.kernels import hyper_prefill, prefill_gemm
 
 FP8_MAX = 448.0
 GEMV_MAX_ROWS = 4
+
+
+def small_rows(flat: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor | None = None, act: int = 0) -> torch.Tensor | None:
+    """act(flat) @ weight.T for a few rows with BF16 activations and FP32 sums: `inkling.gemv` up to GEMV_ROWS rows,
+    `inkling.qkv` (K a multiple of 256, split by `qkv_splits`, the activation of an E4M3 matrix's input inside) up to
+    QKV_ROWS. `weight` E4M3 with its FP32 `scale`, or BF16 (up to GEMV_ROWS). None when neither takes the call."""
+    from hibana.kernels import flashnext_fused as fk
+    from hibana.kernels import inkling
+    rows, k = flat.shape[0], weight.shape[1]
+    # a BF16 matrix past GEMV_ROWS stays on cuBLAS's GEMM, which has no activation quantization to save
+    most = inkling.QKV_ROWS if scale is not None else inkling.GEMV_ROWS
+    if flat.dtype != torch.bfloat16 or not flat.is_contiguous() or flat.data_ptr() % 16 or not 0 < rows <= most:
+        return None
+    scales = None if scale is None else scale.reshape(1)
+    gemv = rows <= inkling.GEMV_ROWS and k % 16 == 0 and k * weight.element_size() <= inkling.gemv_row_bytes()
+    if act != fk.ACT_NONE and (gemv or scale is None):  # once here: each 2-row `gemv` block would recompute all of it
+        flat, act = (torch.nn.functional.silu(flat) if act == fk.ACT_SILU else fk.silu_mul(flat)), fk.ACT_NONE
+    if gemv:
+        return inkling.gemv(flat, weight, scales=scales)
+    if rows > inkling.GEMV_ROWS and k % 256 == 0:
+        return inkling.qkv(flat, weight, scales=scales, splits=inkling.qkv_splits(weight.shape[0], k, flat.device), act=act)
+    return None
 
 
 @dataclass
@@ -41,6 +65,7 @@ class TrunkLinear:
     nf12: object = None  # optional lossless 12-bit copy of a BF16 matrix, which Inkling's decode reads (hibana.kernels.nf12.Nf12)
     shard: Shard = REPLICATED  # which part of the checkpoint's matrix this rank holds (its 3-bit copy loads the same)
     adapter: Adapter | None = None  # a low-rank update added to every call (`attach`)
+    w8a16: bool = False  # an E4M3 matrix's calls of a few rows keep BF16 activations (`small_rows`; Flash-Next's trunk)
 
     @classmethod
     def from_bf16(cls, weight: torch.Tensor, precision: str, shard: Shard = REPLICATED) -> "TrunkLinear":
@@ -107,7 +132,7 @@ class TrunkLinear:
         applies SiLU, or SiLU-mul to a [gate | up] input of twice the width, inside the FP8 quantization where it can
         (the BF16 activation is then never written); `amax_parts`: per-block maxima of |x| its producer computed
         (`grouped_gemma_rms(..., amax=True)`), which let the FP8 path quantize many rows in parallel. Either way the
-        projection is bitwise the unfused chain's."""
+        projection is bitwise the unfused chain's (with `w8a16`, the act and then `gemv` or `qkv` for a few rows)."""
         out = self._project(x, act, amax_parts)
         if self.adapter is None:
             return out
@@ -140,6 +165,9 @@ class TrunkLinear:
                 out = w3.w3_linear(flat.contiguous(), self.w3)
             return out.reshape(*x.shape[:-1], self.out_features)
         flat = flat.contiguous()
+        out = small_rows(flat, self.weight, self.scale, act) if self.w8a16 else None
+        if out is not None:
+            return out.reshape(*x.shape[:-1], self.out_features)
         if rows <= GEMV_MAX_ROWS and k % 512 == 0 and k <= 8192:  # the CUDA GEMV kernel's shape rule
             # decode rows: the GEMV quantizes its input itself (one launch; the bits of quant_fp8_small + fp8_gemv_cuda)
             from hibana.kernels.fp8_gemv_cuda import fp8_gemv_quant_cuda

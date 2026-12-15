@@ -93,7 +93,10 @@ From 16 requests verification is wide enough that MTP's 3 rows a request beat DF
 
 All three serve the NVFP4 experts (no calibrated 3-bit copies yet), NVFP4 K/V and the SSD tier. NVFP4 K/V is the
 model's own arithmetic: Qwen4's attention rounds K and V through FP4 after RoPE (16-value blocks, an E4M3 scale of
-amax / 6), the pool's format; SGLang round-trips them the same way whenever its cache is not FP4.
+amax / 6), the pool's format; SGLang round-trips them the same way whenever its cache is not FP4. With DFlash2
+(`exact` and `fast`) the PLE n-gram table is held in device memory (about 19 GiB, which the KV and state pools then
+do not get), so verification does not wait on the host for the drafted tokens; `HIBANA_PLE_RESIDENT=0` leaves it in
+the host maps.
 
 - **exact**: the BF16 trunk as published, exact verification of DFlash2's 7 drafts, up to 4 requests.
 - **fast** (the default): DFlash2 (depth 9 for one request, 7 for two to four), its selector's top 16 from the 2-bit
@@ -101,7 +104,9 @@ amax / 6), the pool's format; SGLang round-trips them the same way whenever its 
   greedy and T 0.7 tok/s 97.9 / 106.1, 233.9 / 263.0 against 94.3 / 98.7, 223.9 / 241.2), the trunk and vocabulary
   head in FP8 at load, device-resident acceptance, expert sharing (each token keeps its top 4 of 8 experts, a decode or verify
   call reads at most 24 a request and 64 in all), and soft acceptance s = 0.5 for sampled requests. Greedy requests
-  verify exactly.
+  accept a draft within 0.5 of the target's top token among its top 2 (`HIBANA_ACCEPT_DEFAULT=2:0.5`); top-2 within
+  1.0 failed the lossy gate on arithmetic answers. Up to 8 requests decode together: five to eight verify 4 drafts, each token keeping its top 3
+  experts.
 - **throughput**: the MTP head, up to 128 requests decoded together, verifying 2 drafts from 16 requests, Flash-Next's
   sharing (12 experts a request), and the 8-bit DeltaNet state.
 
@@ -141,7 +146,9 @@ Depth 1 at 128 decoded 1,745 / 1,772.
 One request, MTP at depth 4 with the FP8 trunk: a round takes about 39 ms, 27 ms of it verifying 5 rows and 10 ms
 drafting. Verification is close to memory bandwidth: the routed experts (about 35 distinct a layer for 5 rows) take
 9.5 ms and the FP8 trunk and head 9.8 ms. Faster single-request decoding needs fewer bytes: calibrated 3-bit copies of
-the trunk and experts, as Flash-Next serves.
+the trunk and experts, as Flash-Next serves. Decode and verify calls of up to `nvfp4_moe.SHAPES["qwen4"].max_rows`
+rows read the NVFP4 experts through `kernels/nvfp4_moe.py` (two launches, each distinct expert once, CUTLASS's bits);
+larger calls and prefill take `cutlass_fused_moe`.
 
 ## 3-bit copies
 

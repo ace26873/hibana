@@ -2,9 +2,9 @@
 
 The launcher exposes the API at `http://127.0.0.1:30001`; `hibana chat` is a terminal client for it. The supported target
 context is 262,144 tokens as launched (`HIBANA_MAX_CONTEXT`). At most the profile's batch size runs at once
-(`HIBANA_MAX_BATCH`: 4 in `fast` and `exact`; in `throughput` 16 on the 27B and 128 on Flash-Next, 64 with NVFP4
-experts), and at least two batches (and at least 16 requests) can queue. Admission also checks the output budget and
-speculative scratch capacity.
+(`HIBANA_MAX_BATCH`: 4 in `fast` and `exact`, 8 in Qwen4's `fast`; in `throughput` 16 on the 27B and 128 on Flash-Next,
+64 with NVFP4 experts), and at least two batches (and at least 16 requests) can queue. Admission also checks the output
+budget and speculative scratch capacity.
 
 | Endpoint | Purpose |
 |---|---|

@@ -19,7 +19,10 @@ def chat(tok, text: str) -> list[int]:
 
 def numerics(name: str):
     from hibana.engine import config
-    return config.using(config.current().replace(target=name, w3_decode=False, w3_checkpoint=None, ssd=False))
+    cfg = config.current()
+    # Qwen4's DFlash2 profiles hold the PLE table on the device (launch/settings.py)
+    return config.using(cfg.replace(target=name, w3_decode=False, w3_checkpoint=None, ssd=False,
+                                    ple_resident="1" if name == "qwen4" else cfg.ple_resident))
 
 
 @pytest.fixture(scope="module", params=["flashnext", "qwen4"])
