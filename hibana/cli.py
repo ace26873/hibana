@@ -29,7 +29,7 @@ from hibana.launch.settings import LEGACY_PREFIX, PROFILE_NAMES, TARGET_CHOICES,
 
 PROFILE_HELP = {"exact": "the target's own distribution: exact acceptance, no lossy weight copies (benchmarks)",
                 "fast": "the default: every measured speed option, lossy ones included (docs/operations.md#serving-profiles)",
-                "throughput": "fast with more requests at once (27B 16, Flash-Next 128, Nemotron Super 16; Bolt as fast) for evals and many agents"}
+                "throughput": "fast with more requests at once (27B 16, Flash-Next 128, Nemotron Super 16, Inkling 64; Bolt as fast) for evals and many agents"}
 
 
 def add_engine_args(p: argparse.ArgumentParser) -> None:

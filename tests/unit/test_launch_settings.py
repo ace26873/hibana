@@ -99,16 +99,17 @@ def test_inkling_drafts_with_dflash2_unless_told_dspark(env):
     assert s.engine_args()[s.engine_args().index("--accept-soft-gate") + 1] == "3:2.0"
     e = resolve(env, "inkling", "exact")
     assert "HIBANA_ACCEPT_SOFT_GATE" not in e.values and e.get("HIBANA_ACCEPT_DEFAULT") == "off"
-    assert s.get("HIBANA_SPEC") == "7" and s.get("HIBANA_SPEC_DEPTHS") == "1:7,2:7,4:7"
+    assert (s.get("HIBANA_MAX_BATCH"), e.get("HIBANA_MAX_BATCH"), e.get("HIBANA_SPEC_DEPTHS")) == ("32", "32", "1:7,2:7,4:7,8:7,16:7,32:7")
+    assert s.get("HIBANA_SPEC") == "7" and s.get("HIBANA_SPEC_DEPTHS") == "1:7,2:7,4:7,8:7,16:7,32:7"
     d = resolve({**env, "HIBANA_PROPOSER": "dspark"}, "inkling")
-    assert d.proposer == "dspark" and d.get("HIBANA_SPEC_DEPTHS") == "1:3,2:3,4:3" and "--draft" not in d.engine_args()
+    assert d.proposer == "dspark" and d.get("HIBANA_SPEC_DEPTHS") == "1:3,2:3,4:3,8:3,16:3,32:3" and "--draft" not in d.engine_args()
     for p in ("dflash2", "dspark"):
         for profile in ("fast", "throughput"):
             r = resolve({**env, "HIBANA_PROPOSER": p}, "inkling", profile)
             assert (r.get("HIBANA_MOE_KEEP"), r.get("HIBANA_MOE_BUDGET")) == ("4", "12:48")
             assert r.engine_args()[r.engine_args().index("--accept-default") + 1] == "2:0.5"
     t = resolve({**env, "HIBANA_PROPOSER": "dspark"}, "inkling", "throughput")
-    assert t.get("HIBANA_SPEC_DEPTHS") == "1:3,2:3,4:3,8:3,16:3"
+    assert t.get("HIBANA_SPEC_DEPTHS") == "1:3,2:3,4:3,8:3,16:3,32:3,64:3" and t.get("HIBANA_MAX_BATCH") == "64"
 
 
 @pytest.mark.parametrize("value", ["inf", "nan", "-0.5", "x"])

@@ -141,19 +141,26 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
         # 3:2.0) acceptance, below. DSpark: a round verifies the first 3 of the 7: a verified row costs
         # its own experts, and drafts past the third are rarely reached; depth by acceptance up to 7
         # (HIBANA_SPEC_STEP_COST) was within 3% at 1 and 4 requests and 13% / 7% slower at 8 / 16 (the same stack at
-        # T 1.0). Past four requests `exact` decodes plainly. Served tok/s with DSpark over the 18 h2h prompts (thinking
+        # T 1.0). Every profile drafts at every batch. Served tok/s with DSpark over the 18 h2h prompts (thinking
         # off, to 1,024 tokens), one request greedy / T 0.7 (median), then 2 / 4 closed-loop streams in all: BF16 trunk
         # with the drafter 56.6 / 51.7, 72.7 / 99.9, without 39.6 / 38.9, 61.0 / 85.7; FP8 trunk without sharing, with
         # the drafter 68.5 / 65.7, 84.5 / 109.9. The SSD tier stores each visit's K/V and convolution windows and the
         # drafter's context with a prefix; a resume from it matches one from memory bit for bit.
-        p = {"HIBANA_SPEC_DEPTHS": "1:3,2:3,4:3,8:0,16:0", "HIBANA_W3_DECODE": "0", "HIBANA_ACCEPT_DEFAULT": "off",
-             "HIBANA_ACCEPT_SOFT": "0", "HIBANA_DEVICE_ACCEPT": "0", "HIBANA_MAX_BATCH": "4", "HIBANA_SSD": "1",
-             "HIBANA_INKLING_TRUNK": "bf16"}
+        # Up to 32 requests decoded together (64 in throughput): the KV pool holds about 0.8M tokens, past the
+        # batch-four guarantee at every cap. Thinking load (harness think_load.py, effort high, T 0.8, 4,096 tokens,
+        # DFlash2, one Spark), aggregate tok/s at 1 / 4 / 8 / 16 / 24 / 32 requests: fast 141 / 294 / 448 / 659 /
+        # 732 / 860, where a cap of 4 holds every count past four at its four-request rate (311 / 312 at 8 / 24);
+        # exact drafting 158 at 4, then 241 / 380 / 454 / 545 against 100 / 147 / 185 / 217 decoding plainly past four.
+        d = 7 if proposer == "dflash2" else 3
+        buckets = (1, 2, 4, 8, 16, 32, 64) if profile == "throughput" else (1, 2, 4, 8, 16, 32)
+        p = {"HIBANA_SPEC_DEPTHS": ",".join(f"{n}:{d}" for n in buckets), "HIBANA_W3_DECODE": "0",
+             "HIBANA_ACCEPT_DEFAULT": "off", "HIBANA_ACCEPT_SOFT": "0", "HIBANA_DEVICE_ACCEPT": "0",
+             "HIBANA_MAX_BATCH": str(buckets[-1]), "HIBANA_SSD": "1", "HIBANA_INKLING_TRUNK": "bf16"}
         if proposer == "dflash2":
-            # incoai's DFlash2 draft (docs/inkling.md#dflash2): a round verifies its whole block of 7 at one to four
-            # requests. Same h2h measurement, `exact`: 58.6 / 60.6, 82.6 / 111.8 against DSpark's 54.8 / 53.8, 72.3 /
+            # incoai's DFlash2 draft (docs/inkling.md#dflash2): a round verifies its whole block of 7 at every batch.
+            # Same h2h measurement, `exact`: 58.6 / 60.6, 82.6 / 111.8 against DSpark's 54.8 / 53.8, 72.3 /
             # 100.6; verifying 5 or 4 was slower (55.5 / 51.1, 80.4 / 109.4 and 55.6 / 58.6, 81.9 / 107.3)
-            p.update(HIBANA_SPEC_DEPTHS="1:7,2:7,4:7,8:0,16:0", HIBANA_DRAFT="pinned")
+            p["HIBANA_DRAFT"] = "pinned"
         if profile == "exact":
             return p
         # fast, throughput: the attention projections and the vocabulary head in FP8 (the checkpoint's are BF16): a decode
@@ -188,11 +195,9 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
         # DFlash2 -0.07 / -0.51, every interval across zero; at s = 0.5 the same stack lost 2.1 (DSpark) and 2.8
         # (DFlash2) points on LiveCodeBench.
         p["HIBANA_ACCEPT_SOFT_GATE"] = "3:2.0"
-        if profile == "throughput":
-            # both drafters draft at every batch: at 8 / 16 streams (FP8 trunk, exact acceptance, keep 6 at 16:64)
-            # DSpark gave 173.3 / 243.3 tok/s and DFlash2 178.8 / 303.3 against 125.8 / 196.0 for plain decode
-            d = "7" if proposer == "dflash2" else "3"
-            p.update(HIBANA_MAX_BATCH="16", HIBANA_SPEC_DEPTHS=",".join(f"{n}:{d}" for n in (1, 2, 4, 8, 16)))
+        # throughput: up to 64 requests (thinking load as above: 680 / 879 / 1,016 tok/s at 16 / 32 / 64). Drafting
+        # at every batch, at 8 / 16 streams (FP8 trunk, exact acceptance, keep 6 at 16:64): DSpark 173.3 / 243.3 tok/s
+        # and DFlash2 178.8 / 303.3 against 125.8 / 196.0 for plain decode
         return p
     flashnext = target in ("flashnext", "qwen4")
     if target == "qwen4":

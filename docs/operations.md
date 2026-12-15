@@ -226,7 +226,7 @@ the config file wins. `/get_server_info` reports the profile under `config`.
 | NVFP4 KV cache (`HIBANA_KV_FORMAT`, [below](#nvfp4-kv)) | FP8 | one Spark: NVFP4 (the 27B and Flash-Next; Nemotron serves FP8 only); two Sparks FP8 | as fast |
 | Budgeted expert selection (`HIBANA_MOE_KEEP`, `HIBANA_MOE_BUDGET`) | off | Flash-Next: keep 4, budget 12:64; Nemotron: keep 12, budget 48:128; Bolt: keep 6, budget 20:64; Inkling: keep 4, budget 12:48 | as fast |
 | Optimized QSA prefill kernels (`HIBANA_QSA_PREFILL_BACKEND`) | off (original) | Flash-Next: auto (where eligible: SM121, one or two Sparks, through 32K) | as fast |
-| Requests decoded together (`HIBANA_MAX_BATCH`) | 4 | Qwen4 8; else 4 | 27B and Inkling 16; Flash-Next 128 (64 with NVFP4 experts) |
+| Requests decoded together (`HIBANA_MAX_BATCH`) | 4; Inkling 32 | Qwen4 8; Inkling 32; else 4 | 27B 16; Inkling 64; Flash-Next 128 (64 with NVFP4 experts) |
 | Reduced recurrent state (`HIBANA_SSM_STATE`) | off (FP32) | Nemotron: FP16 with stochastic rounding; Bolt: int8; else FP32 | 8-bit GDN state; Nemotron FP16 with stochastic rounding; Bolt int8 |
 
 Relaxed acceptance for greedy requests accepts a drafted token the target ranks within its top-k and within a logit
