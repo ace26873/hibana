@@ -39,12 +39,15 @@ def _user_settings() -> dict[str, str]:
 def _serve_args(s: Settings, args, port: int, home: Path | None = None) -> list[str]:
     """One copy's `hibana serve` arguments: the target and profile, this launch's options, its port."""
     out = ["serve", s.target, f"--{s.profile}", "--port", str(port), "--no-fetch"]
-    for flag, value in (("--context-length", args.context_length), ("--max-batch", args.max_batch)):
+    for flag, attr in (("--context-length", "context_length"), ("--max-batch", "max_batch"),
+                       ("--proposer", "proposer"), ("--spec", "spec"), ("--draft-precision", "draft_precision"),
+                       ("--spec-depths", "spec_depths"), ("--accept-default", "accept_default")):
+        value = getattr(args, attr, None)
         if value is not None:
             out += [flag, str(value)]
-    if args.traces:
+    if getattr(args, "traces", False):
         out.append("--traces")
-    if args.draft:
+    if getattr(args, "draft", None):
         draft = str(Path(args.draft).expanduser().resolve())
         out += ["--draft", rehome(draft, str(Path.home()), str(home)) if home is not None else draft]
     return out
@@ -116,7 +119,14 @@ class Copies:
 
 
 def peers(s: Settings, dp: int) -> list[str]:
-    """The first dp - 1 of HIBANA_TP_PEERS (else HIBANA_TP_PEER, else the RoCE neighbors): any of them serves a copy."""
+    """The first dp - 1 peers: HIBANA_TP_PEER for dp=2 (so a config listing four Sparks still serves two), else the
+    first dp - 1 of HIBANA_TP_PEERS, else RoCE neighbors."""
+    if dp == 2:
+        one = tp._parse_peer_list(s.get("HIBANA_TP_PEER"))
+        if one:
+            if len(one) != 1:
+                raise RuntimeError(f"HIBANA_TP_PEER must name one peer for --dp 2, got {len(one)}: {one}")
+            return one
     listed = tp._parse_peer_list(s.get("HIBANA_TP_PEERS") or s.get("HIBANA_TP_PEER"))
     if not listed:
         return tp.peers(s, dp)
@@ -145,7 +155,13 @@ def serve(s: Settings, w3: Path | None, args, dp: int, log=print) -> int:
                 log("data parallel: a copy exited before serving; stopping the others")
                 return 1
             await asyncio.sleep(2)
-        server = asyncio.create_task(router.serve(s.host, s.port))
+        ready = asyncio.Event()
+        server = asyncio.create_task(router.serve(s.host, s.port, ready))
+        waiter = asyncio.create_task(ready.wait())
+        done, _ = await asyncio.wait({server, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        if server in done:
+            waiter.cancel()
+            server.result()  # propagate bind error
         log(f"serving on {s.url} (data parallel: {dp} copies)")
         while not stop.is_set() and any(copies.alive()):
             await asyncio.sleep(1)

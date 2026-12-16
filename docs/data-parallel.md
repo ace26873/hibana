@@ -31,7 +31,7 @@ conversations under one system prompt spread out. A request without a match, or 
 in flight beyond the least loaded copy, goes to the least loaded copy. A copy that stops answering is routed around.
 
 `/health` answers 200 when every copy does (`{"backends": [...]}`); `/get_server_info` is the first copy's, with every
-copy's under `data_parallel`.
+copy's under `data_parallel`; `POST /flush_cache` fans out to every copy.
 
 ## Measured
 

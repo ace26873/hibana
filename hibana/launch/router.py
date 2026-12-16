@@ -123,28 +123,31 @@ class Router:
         self.backends, self.log = backends, log
         self.policy = Policy(len(backends), slack)
 
-    async def _get(self, i: int, path: str, timeout: float = 5.0) -> tuple[int, bytes] | None:
-        """A GET to backend i: (status, body), or None when it does not answer."""
+    async def _request(self, i: int, method: str, path: str, body: bytes = b"", timeout: float = 5.0) -> tuple[int, bytes] | None:
+        """A short HTTP request to backend i: (status, body), or None when it does not answer."""
         host, port = self.backends[i]
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
-            writer.write(f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n".encode())
+            head_lines = [f"{method} {path} HTTP/1.1", f"Host: {host}:{port}", "Connection: close"]
+            if body or method == "POST":
+                head_lines.append(f"Content-Length: {len(body)}")
+            writer.write(("\r\n".join(head_lines) + "\r\n\r\n").encode() + body)
             await writer.drain()
             raw = await asyncio.wait_for(reader.read(), timeout)
             writer.close()
-            head, _, body = raw.partition(b"\r\n\r\n")
-            return int(head.split(b" ", 2)[1]), body
+            head, _, resp_body = raw.partition(b"\r\n\r\n")
+            return int(head.split(b" ", 2)[1]), resp_body
         except (OSError, asyncio.TimeoutError, ValueError, IndexError):
             return None
 
     async def check(self) -> list[bool]:
         """Each backend's /health now (and the policy's view of it)."""
-        answers = await asyncio.gather(*(self._get(i, "/health") for i in range(len(self.backends))))
+        answers = await asyncio.gather(*(self._request(i, "GET", "/health") for i in range(len(self.backends))))
         self.policy.healthy = [a is not None and a[0] == 200 for a in answers]
         return self.policy.healthy
 
     async def _server_info(self) -> bytes:
-        answers = await asyncio.gather(*(self._get(i, "/get_server_info") for i in range(len(self.backends))))
+        answers = await asyncio.gather(*(self._request(i, "GET", "/get_server_info") for i in range(len(self.backends))))
         infos = []
         for a in answers:
             try:
@@ -153,6 +156,11 @@ class Router:
                 infos.append(None)
         first = next((x for x in infos if isinstance(x, dict)), {})
         return json.dumps({**first, "data_parallel": {"size": len(self.backends), "backends": infos}}).encode()
+
+    async def _flush_all(self, body: bytes) -> tuple[bool, list[bool]]:
+        answers = await asyncio.gather(*(self._request(i, "POST", "/flush_cache", body, timeout=30.0) for i in range(len(self.backends))))
+        ok = [a is not None and a[0] == 200 for a in answers]
+        return any(ok) and all(ok), ok
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -169,6 +177,11 @@ class Router:
                 return
             if path == "/get_server_info":
                 writer.write(_response("200 OK", await self._server_info()))
+                return
+            if path == "/flush_cache" and method == "POST":
+                all_ok, ok = await self._flush_all(body)
+                writer.write(_response("200 OK" if all_ok else "503 Service Unavailable",
+                                       json.dumps({"backends": ok}).encode()))
                 return
             try:
                 keys = affinity_keys(path, json.loads(body)) if body and method == "POST" else ([], [])
@@ -195,7 +208,6 @@ class Router:
             host, port = self.backends[i]
             # counted before the first await: requests arriving together see each other's choices
             self.policy.inflight[i] += 1
-            self.policy.remember(leave, i)
             try:
                 up_reader, up_writer = await asyncio.open_connection(host, port)
             except OSError:
@@ -207,12 +219,18 @@ class Router:
                 drop = {"host", "connection", "content-length", "transfer-encoding", "keep-alive"}
                 lines = [f"{method} {target} HTTP/1.1", f"Host: {host}:{port}", "Connection: close",
                          f"Content-Length: {len(body)}"] + [f"{k}: {v}" for k, v in headers if k.lower() not in drop]
-                up_writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body)
-                await up_writer.drain()
-                resp_head = await _read_head(up_reader)
+                try:
+                    up_writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body)
+                    await up_writer.drain()
+                    resp_head = await _read_head(up_reader)
+                except OSError:
+                    resp_head = None
                 if resp_head is None:
-                    writer.write(_response("502 Bad Gateway", b'{"error": "backend closed the connection"}'))
-                    return
+                    # A dead remote copy behind an open ssh tunnel accepts TCP then closes before sending headers.
+                    self.policy.healthy[i] = False
+                    self.log(f"data parallel: backend {i} ({host}:{port}) closed before responding; routing around it")
+                    continue
+                self.policy.remember(leave, i)
                 status, *rest = resp_head.decode("latin-1").split("\r\n")
                 kept = [line for line in rest if line and line.split(":", 1)[0].strip().lower() not in ("connection", "keep-alive")]
                 writer.write(("\r\n".join([status, *kept, "Connection: close"]) + "\r\n\r\n").encode("latin-1"))

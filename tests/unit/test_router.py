@@ -129,3 +129,65 @@ def test_requests_arriving_together_spread_over_the_backends():
         a.close()
         b.close()
     asyncio.run(run())
+
+
+def test_accept_then_close_tunnel_fails_over_and_flush_cache_fans_out():
+    async def run():
+        flushed = []
+
+        async def drop_immediately(reader, writer):
+            writer.close()
+
+        dead_tunnel = await asyncio.start_server(drop_immediately, "127.0.0.1", 0)
+        p_dead = dead_tunnel.sockets[0].getsockname()[1]
+
+        async def good_handle(reader, writer):
+            head = await reader.readuntil(b"\r\n\r\n")
+            length = next((int(line.split(b":")[1]) for line in head.split(b"\r\n") if line.lower().startswith(b"content-length")), 0)
+            if length:
+                await reader.readexactly(length)
+            if head.startswith(b"POST /flush_cache"):
+                flushed.append("good")
+                out = b'{"ok": true}'
+            else:
+                out = b'{"backend": "good"}'
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(out) + out)
+            await writer.drain()
+            writer.close()
+
+        good = await asyncio.start_server(good_handle, "127.0.0.1", 0)
+        p_good = good.sockets[0].getsockname()[1]
+        router = Router([("127.0.0.1", p_dead), ("127.0.0.1", p_good)], log=lambda *_: None)
+        task = await _serve(router)
+        status, body = await _request(router.port, "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
+        assert status == 200 and json.loads(body)["backend"] == "good"
+        assert router.policy.healthy == [False, True]
+
+        status, body = await _request(router.port, "/flush_cache", {})
+        assert status == 503 and json.loads(body)["backends"] == [False, True] and flushed == ["good"]
+
+        good2 = await asyncio.start_server(good_handle, "127.0.0.1", 0)
+        router2 = Router([("127.0.0.1", p_good), ("127.0.0.1", good2.sockets[0].getsockname()[1])], log=lambda *_: None)
+        task2 = await _serve(router2)
+        status, body = await _request(router2.port, "/flush_cache", {})
+        assert status == 200 and json.loads(body)["backends"] == [True, True] and len(flushed) == 3
+
+        for t in (task, task2):
+            t.cancel()
+        for srv in (dead_tunnel, good, good2):
+            srv.close()
+    asyncio.run(run())
+
+
+def test_dp_peers_prefers_tp_peer_for_two_and_forwards_cli_flags():
+    from types import SimpleNamespace
+    from hibana.launch import dp
+    both = {"HIBANA_TP_PEER": "spark2", "HIBANA_TP_PEERS": "spark3,spark4,spark5"}
+    s = SimpleNamespace(get=lambda k, d="": both.get(k, d), target="flashnext", profile="fast")
+    assert dp.peers(s, 2) == ["spark2"]
+    assert dp.peers(s, 4) == ["spark3", "spark4", "spark5"]
+    args = SimpleNamespace(context_length=8192, max_batch=8, proposer="mtp", spec=0,
+                           draft_precision=None, spec_depths="4:2", accept_default="off", traces=False, draft=None)
+    argv = dp._serve_args(s, args, 30104)
+    assert "--spec" in argv and argv[argv.index("--spec") + 1] == "0"
+    assert "--proposer" in argv and "--spec-depths" in argv and "--accept-default" in argv
