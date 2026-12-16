@@ -147,8 +147,8 @@ def run_engine(args, parser) -> int:
         parser.error("Bolt has no in-checkpoint MTP; use LiLiCorr DFlash2 at depth 1..7, or --spec 0")
     if args.tp > 1:
         family = targets.get(target).family
-        if family not in ("qwen38", "flashnext", "nemotron") or target == "bolt":
-            parser.error("tensor parallel serves the 27B, Flash-Next, Qwen4 and Nemotron (Bolt and Inkling serve on one Spark)")
+        if family not in ("qwen38", "flashnext", "nemotron"):
+            parser.error("tensor parallel serves the 27B, Flash-Next, Qwen4, Nemotron and Bolt (Inkling serves on one Spark)")
         if family == "qwen38" and args.spec and args.proposer == "mtp":
             parser.error("the 27B serves tensor-parallel with DFlash2, not MTP")
         if target == "flashnext" and args.spec and args.proposer == "dflash2":

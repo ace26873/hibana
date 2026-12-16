@@ -672,8 +672,8 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     max_context = int(values.get("HIBANA_MAX_CONTEXT") or DEFAULT_CONTEXT)
     _check(2 <= max_context <= DEFAULT_CONTEXT, f"HIBANA_MAX_CONTEXT must be in [2, {DEFAULT_CONTEXT}]")
     if tp > 1:
-        _check(name in ("qwen38", "flashnext", "qwen4", "nemotron"),
-               "tensor parallel serves the 27B, Flash-Next, Qwen4 and Nemotron (Bolt and Inkling serve on one Spark)")
+        _check(name in ("qwen38", "flashnext", "qwen4", "nemotron", "bolt"),
+               "tensor parallel serves the 27B, Flash-Next, Qwen4, Nemotron and Bolt (Inkling serves on one Spark)")
         _check(name != "nemotron" or values.get("HIBANA_W3_DECODE") == "1",
                "Nemotron serves tensor-parallel with its 3-bit experts (fast, throughput): exact serves on one Spark")
         _check(not (name == "qwen38" and spec and proposer == "mtp"),
