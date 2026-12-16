@@ -243,7 +243,7 @@ class VocabParallelHead:
         mine = (cand >= self.offset) & (cand < self.offset + self.local)
         rows = self.lm_head.weight[(cand - self.offset).clamp(0, self.local - 1)].float()  # [M, r, K]
         exact = torch.bmm(rows, flat.float().unsqueeze(-1)).squeeze(-1) * mine  # each candidate's logit on its own rank
-        exact = all_reduce(exact)  # FP32: NCCL; exactly one rank adds each candidate's logit to zeros
+        exact = all_reduce(exact)  # FP32: exactly one rank adds each candidate's logit to zeros
         return cand.gather(-1, exact.argmax(-1, keepdim=True)).squeeze(-1)
 
     def argmax(self, x: torch.Tensor) -> torch.Tensor:

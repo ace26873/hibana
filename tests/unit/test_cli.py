@@ -280,7 +280,7 @@ def test_rank0_gets_the_resolved_settings_not_the_callers(monkeypatch):
     monkeypatch.setenv("HIBANA_TRACES", "off")
     monkeypatch.setenv("HIBANA_SPEC", "9")
     monkeypatch.setenv("HOME_MARKER", "kept")
-    tp.Pair("peer-host", {"HIBANA_SPEC": "4", "HIBANA_TARGET": "qwen38"}, "hibana", ["engine"]).start()
+    tp.Group("peer-host", {"HIBANA_SPEC": "4", "HIBANA_TARGET": "qwen38"}, "hibana", ["engine"]).start()
     (_, rank1_env), (_, rank0_env) = started
     assert "HIBANA_TRACES" not in rank0_env and rank0_env["HIBANA_SPEC"] == "4" and rank0_env["HOME_MARKER"] == "kept"
 

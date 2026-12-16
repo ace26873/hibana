@@ -617,7 +617,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     kv_format = values.get("HIBANA_KV_FORMAT", "fp8")
     _check(kv_format in ("fp8", "nvfp4", "sim-fp4", "sim-k8v4", "sim-bf16"),
            "HIBANA_KV_FORMAT must be fp8 or nvfp4 (sim-fp4, sim-k8v4, sim-bf16: the accuracy screen)")
-    _check(kv_format == "fp8" or tp == 1, "HIBANA_KV_FORMAT=nvfp4 is unmeasured on two Sparks: serve FP8 KV tensor parallel")
+    _check(kv_format == "fp8" or tp == 1, "HIBANA_KV_FORMAT=nvfp4 is unmeasured on two Sparks: serve FP8 KV tensor-parallel")
     _check(kv_format == "fp8" or not TARGET_SETTINGS[name].get("fp8_kv_only"), f"{name} serves an FP8 KV cache only (HIBANA_KV_FORMAT=fp8): NVFP4 KV is not supported for it yet")
     _check(values.get("HIBANA_DRAFT_VOCAB", "0").isdigit(), "HIBANA_DRAFT_VOCAB must be a row count (0 = the full lm_head)")
     _check(values.get("HIBANA_SSD", "0") in ("0", "1"), "HIBANA_SSD must be 0 or 1")

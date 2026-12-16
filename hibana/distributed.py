@@ -38,6 +38,8 @@ class DistributedInfo:
 _TP_INFO = DistributedInfo(0, 1)
 _ONE_SHOT = None  # the RDMA one-shot all-reduce between two ranks
 _GROUP4 = None    # the 4-rank RDMA ring or mesh transport (all-reduce and all-gather)
+_GROUP4_ALL = False  # a ring: NCCL's control plane is on LAN sockets there, so the transport carries every size
+_GROUP4_MAX = 0      # the transport's largest message; longer ones go through in chunks
 # Above 4 MiB NCCL's ring keeps up on two Sparks (a tie at 8 MiB, ahead at a 20 MiB prefill chunk); below, the one-shot
 # is 2.5-5x faster (profiling/tp_comm.py): decode and verification at up to 25 x 16 rows, prefill chunks of up to 409 tokens.
 ONE_SHOT_MAX_BYTES = 4 << 20
@@ -55,7 +57,7 @@ def get_tp_info() -> DistributedInfo:
 def init_distributed(rank: int, size: int, address: str, allreduce: str = "rdma") -> None:
     """Join the tensor-parallel group whose primary rank listens on `address` (host:port). `allreduce` "nccl" runs
     every collective on NCCL, as vLLM does; "rdma" takes the RDMA transport (2-rank one-shot or 4-rank ring/mesh)."""
-    global _ONE_SHOT, _GROUP4
+    global _ONE_SHOT, _GROUP4, _GROUP4_ALL, _GROUP4_MAX
     set_tp_info(rank, size)
     torch.cuda.set_device(0)
     dist.init_process_group("nccl", init_method=f"tcp://{address}", rank=rank, world_size=size,
@@ -67,6 +69,7 @@ def init_distributed(rank: int, size: int, address: str, allreduce: str = "rdma"
         _ONE_SHOT.connect(infos[1 - rank])
     elif size == 4 and allreduce == "rdma":
         _GROUP4 = rdma_oneshot.create_group4(rank, size, ONE_SHOT_MAX_BYTES)
+        _GROUP4_ALL, _GROUP4_MAX = _GROUP4.mode() == 1, _GROUP4.max_bytes()
     if size > 1:
         _watch_peers(rank, size, address)
 
@@ -128,36 +131,31 @@ def div_even(n: int, size: int) -> int:
     return n // size
 
 
+def _group4_carries(nbytes: int) -> bool:
+    return _GROUP4 is not None and (_GROUP4_ALL or nbytes <= ONE_SHOT_MAX_BYTES)
+
+
 def uses_rdma_allreduce(nbytes: int) -> bool:
     """Whether `all_reduce` takes the RDMA transport for a BF16 tensor of `nbytes` bytes."""
-    if _ONE_SHOT is not None:
-        return nbytes <= ONE_SHOT_MAX_BYTES
-    if _GROUP4 is not None:
-        # On a direct-cabled 4-Spark ring (mode 1), NCCL uses LAN sockets so RDMA carries all sizes (chunked > 4 MiB).
-        return _GROUP4.mode() == 1 or nbytes <= ONE_SHOT_MAX_BYTES
-    return False
+    return (_ONE_SHOT is not None and nbytes <= ONE_SHOT_MAX_BYTES) or _group4_carries(nbytes)
 
 
 def all_reduce(x: torch.Tensor) -> torch.Tensor:
-    """The sum of every rank's partial `x`, in place: RDMA one-shot/ring where supported, NCCL otherwise."""
+    """The sum of every rank's partial `x`, in place: the RDMA transport where it carries the tensor (decode-sized
+    BF16 between two ranks; on four, BF16 or FP32 up to 4 MiB, every size on a ring), NCCL otherwise."""
     nbytes = x.numel() * x.element_size()
     if nbytes == 0 or _TP_INFO.size == 1:
         return x
     if _ONE_SHOT is not None and x.dtype == torch.bfloat16 and nbytes <= ONE_SHOT_MAX_BYTES:
         _ONE_SHOT.all_reduce(x)
-    elif _GROUP4 is not None and x.is_cuda and x.dtype in (torch.bfloat16, torch.float32) and (
-            _GROUP4.mode() == 1 or nbytes <= ONE_SHOT_MAX_BYTES):
-        max_b = _GROUP4.max_bytes()
-        if nbytes <= max_b and x.is_contiguous():
-            _GROUP4.all_reduce(x)
-        else:
-            flat = x.contiguous().view(-1)
-            step = max_b // x.element_size()
-            for start in range(0, flat.numel(), step):
-                _GROUP4.all_reduce(flat[start:start + step])
-            if not x.is_contiguous():
-                x.copy_(flat.view_as(x))
-    elif _TP_INFO.size > 1:
+    elif x.is_cuda and x.dtype in (torch.bfloat16, torch.float32) and _group4_carries(nbytes):
+        flat = x.contiguous().view(-1)
+        step = _GROUP4_MAX // x.element_size()
+        for start in range(0, flat.numel(), step):
+            _GROUP4.all_reduce(flat[start:start + step])
+        if not x.is_contiguous():
+            x.copy_(flat.view_as(x))
+    else:
         dist.all_reduce(x)
     return x
 
@@ -171,16 +169,14 @@ def all_gather(x: torch.Tensor) -> torch.Tensor:
     x_c = x.contiguous()
     out = x_c.new_empty((_TP_INFO.size, *x_c.shape))
     nbytes = x_c.numel() * x_c.element_size()
-    if _GROUP4 is not None and x_c.is_cuda and (_GROUP4.mode() == 1 or nbytes <= ONE_SHOT_MAX_BYTES):
-        max_b = _GROUP4.max_bytes()
-        if nbytes <= max_b:
+    if x_c.is_cuda and _group4_carries(nbytes):
+        if nbytes <= _GROUP4_MAX:
             _GROUP4.all_gather(out, x_c)
         else:
-            flat = x_c.view(-1)
-            out_flat = out.view(_TP_INFO.size, -1)
-            step = max_b // x_c.element_size()
+            flat, out_flat = x_c.view(-1), out.view(_TP_INFO.size, -1)
+            step = _GROUP4_MAX // x_c.element_size()
             for start in range(0, flat.numel(), step):
-                part = flat[start:start + step].contiguous()
+                part = flat[start:start + step]
                 gathered = part.new_empty((_TP_INFO.size, part.numel()))
                 _GROUP4.all_gather(gathered, part)
                 out_flat[:, start:start + part.numel()].copy_(gathered)

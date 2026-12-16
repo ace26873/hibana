@@ -85,6 +85,7 @@ def run_engine(args, parser) -> int:
     """Serve with explicit settings; whatever is not given resolves as `hibana serve` would (the environment holds the rest)."""
     from hibana import target as targets
     from hibana.distributed import broadcast_pyobj, close_distributed, init_distributed
+    from hibana.engine.config import rehome
     from hibana.engine import config as engine_config
     from hibana.proposers.factory import MAX_DEPTHS
 
@@ -103,16 +104,11 @@ def run_engine(args, parser) -> int:
             parser.error("HIBANA_TP_ALLREDUCE must be rdma or nccl")
         init_distributed(args.tp_rank, args.tp, args.tp_address, cfg.tp_allreduce)
         cfg = broadcast_pyobj(cfg)  # every rank serves with the primary's environment, not its own
-        primary_home = broadcast_pyobj(str(Path.home()))
-        local_home = str(Path.home())
-        cfg = cfg.remap_home(primary_home, local_home)
-        if primary_home != local_home:
-            src = primary_home.rstrip("/")
-            dst = local_home.rstrip("/")
-            for attr in ("traces", "draft"):
-                val = getattr(args, attr, None)
-                if isinstance(val, str) and (val == src or val.startswith(src + "/")):
-                    setattr(args, attr, dst + val[len(src):])
+        primary_home, home = broadcast_pyobj(str(Path.home())), str(Path.home())
+        cfg = cfg.remap_home(primary_home, home)
+        for attr in ("traces", "draft"):
+            if isinstance(getattr(args, attr, None), str):
+                setattr(args, attr, rehome(getattr(args, attr), primary_home, home))
     if args.spec is None:
         env = cfg.spec
         args.spec = int(env) if env not in (None, "", "auto") else {"mtp": 3}.get(args.proposer, MAX_DEPTHS[args.proposer])

@@ -15,7 +15,6 @@ every rank runs under, e.g. "nsys profile -o /path/tp4_%h ..." (%h: each host's 
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import shlex
@@ -25,8 +24,10 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from hibana.engine.config import rehome
 from hibana.launch import guard
 from hibana.launch.preflight import pinned_snapshots, snapshot_dir
 from hibana.launch.settings import CHECKOUT, Settings
@@ -188,20 +189,9 @@ def copy(peer_host: str, paths: list[Path], log=print, remote_home: Path | None 
 
 
 def _remap_env(env: dict[str, str], remote_home: Path) -> dict[str, str]:
-    src = str(Path.home()).rstrip("/")
-    dst = str(remote_home).rstrip("/")
-    if src == dst:
-        return env
-    prefix = src + "/"
-    out = {}
-    for k, v in env.items():
-        if v == src or v.startswith(prefix):
-            out[k] = dst + v[len(src):]
-        elif k == "PATH":
-            out[k] = ":".join(dst + part[len(src):] if (part == src or part.startswith(prefix)) else part for part in v.split(":"))
-        else:
-            out[k] = v
-    return out
+    src, dst = str(Path.home()), str(remote_home)
+    return {k: ":".join(rehome(part, src, dst) for part in v.split(":")) if k == "PATH" else rehome(v, src, dst)
+            for k, v in env.items()}
 
 
 def _is_roce_netdev(device: str) -> bool:
@@ -289,9 +279,6 @@ class Group:
     def signal_rank0(self, sig=signal.SIGTERM) -> None:
         if self.rank0 is not None and self.rank0.poll() is None:
             self.rank0.send_signal(sig)
-
-
-Pair = Group  # backward-compatible alias
 
 
 def _prepare_peers(s: Settings, peer_hosts: list[str], w3: Path | None, log=print, models: bool = True) -> dict[str, Path]:

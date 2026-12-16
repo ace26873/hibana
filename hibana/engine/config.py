@@ -82,6 +82,14 @@ def _str(env: Mapping[str, str], name: str, default: str | None = None) -> str |
 
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")  # a request's or the server's effort; none: thinking off
 
+def rehome(path: str, src_home: str, dst_home: str) -> str:
+    """`path` under `src_home` moved under `dst_home`; any other path as it is."""
+    src, dst = src_home.rstrip("/"), dst_home.rstrip("/")
+    if src and (path == src or path.startswith(src + "/")):
+        return dst + path[len(src):]
+    return path
+
+
 @dataclass(frozen=True)
 class EngineConfig:
     # --- target and files
@@ -275,17 +283,10 @@ class EngineConfig:
         return dataclasses.replace(self, **changes)
 
     def remap_home(self, src_home: str, dst_home: str) -> EngineConfig:
-        """Rewrite paths inside the primary rank's home directory onto this rank's home directory."""
-        src, dst = src_home.rstrip("/"), dst_home.rstrip("/")
-        if not src or src == dst:
-            return self
-        prefix = src + "/"
-        changes = {}
-        for field in ("hf_cache", "flashnext_cache", "results", "w3_checkpoint", "draft_dir", "ssd_dir", "traces"):
-            val = getattr(self, field)
-            if isinstance(val, str) and (val == src or val.startswith(prefix)):
-                changes[field] = dst + val[len(src):]
-        return self.replace(**changes) if changes else self
+        """Paths inside the primary rank's home directory moved onto this rank's (peers may run as other users)."""
+        fields = ("hf_cache", "flashnext_cache", "results", "w3_checkpoint", "draft_dir", "ssd_dir", "traces")
+        changes = {f: rehome(getattr(self, f), src_home, dst_home) for f in fields if isinstance(getattr(self, f), str)}
+        return self.replace(**{f: v for f, v in changes.items() if v != getattr(self, f)}) if src_home != dst_home else self
 
     def describe(self) -> dict:
         """Every field, for `/get_server_info` and run records."""
