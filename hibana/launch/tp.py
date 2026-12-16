@@ -53,22 +53,27 @@ def _parse_peer_list(raw: str) -> list[str]:
 
 
 def peers(s: Settings, tp: int = 2) -> list[str]:
-    """`tp - 1` peer ssh targets from HIBANA_TP_PEERS (or HIBANA_TP_PEER for tp=2), else RoCE neighbors answering ssh."""
+    """`tp - 1` peer ssh targets: HIBANA_TP_PEER for tp=2 (so a config listing four Sparks still serves two),
+    HIBANA_TP_PEERS, else RoCE neighbors answering ssh (a switch shows every peer; a 4-Spark ring shows only the two
+    neighbors, so --tp 4 on a ring needs HIBANA_TP_PEERS)."""
     need = tp - 1
     if need < 1:
         return []
-    raw_list = s.get("HIBANA_TP_PEERS") or os.environ.get("HIBANA_TP_PEERS", "")
+    raw_one = s.get("HIBANA_TP_PEER")
+    raw_list = s.get("HIBANA_TP_PEERS")
+    if raw_one and need == 1:
+        found = _parse_peer_list(raw_one)
+        if len(found) != 1:
+            raise RuntimeError(f"HIBANA_TP_PEER must name one peer for --tp 2, got {len(found)}: {found}")
+        return found
     if raw_list:
         found = _parse_peer_list(raw_list)
         if len(found) != need:
-            raise RuntimeError(f"HIBANA_TP_PEERS must list {need} peer(s) for --tp {tp}, got {len(found)}: {found}")
+            hint = "; set HIBANA_TP_PEER to the peer for --tp 2" if need == 1 else ""
+            raise RuntimeError(f"HIBANA_TP_PEERS must list {need} peer(s) for --tp {tp}, got {len(found)}: {found}{hint}")
         return found
-    raw_one = s.get("HIBANA_TP_PEER") or os.environ.get("HIBANA_TP_PEER", "")
     if raw_one:
-        found = _parse_peer_list(raw_one)
-        if len(found) != need:
-            raise RuntimeError(f"HIBANA_TP_PEER lists {len(found)} peer(s); set HIBANA_TP_PEERS to {need} peers for --tp {tp}")
-        return found
+        raise RuntimeError(f"HIBANA_TP_PEER names one peer; set HIBANA_TP_PEERS to {need} peers for --tp {tp}")
     discovered: list[str] = []
     for net in sorted(Path("/sys/class/infiniband").glob("*/device/net/*")):
         out = subprocess.run(["ip", "-4", "neigh", "show", "dev", net.name], capture_output=True, text=True).stdout
@@ -84,7 +89,8 @@ def peers(s: Settings, tp: int = 2) -> list[str]:
                     return discovered
     if need == 1:
         raise RuntimeError("no peer found: set HIBANA_TP_PEER to the other Spark's address on the RoCE link")
-    raise RuntimeError(f"found {len(discovered)} of {need} peers: set HIBANA_TP_PEERS to {need} comma-separated Spark addresses")
+    raise RuntimeError(f"found {len(discovered)} of {need} peers on the RoCE links (a ring shows only the two neighbors): "
+                       f"set HIBANA_TP_PEERS to {need} comma-separated ssh targets")
 
 
 def peer(s: Settings) -> str:

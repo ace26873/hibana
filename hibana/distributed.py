@@ -14,6 +14,7 @@ a gloo round trip costs about 5 ms, an NCCL one about 0.2 ms.
 from __future__ import annotations
 
 import os
+import pickle
 import socket
 import sys
 import threading
@@ -60,7 +61,7 @@ def init_distributed(rank: int, size: int, address: str, allreduce: str = "rdma"
     dist.init_process_group("nccl", init_method=f"tcp://{address}", rank=rank, world_size=size,
                             device_id=torch.device("cuda", 0))
     if size == 2 and allreduce == "rdma":
-        _ONE_SHOT = rdma_oneshot.create(ONE_SHOT_MAX_BYTES)
+        _ONE_SHOT = rdma_oneshot.create(ONE_SHOT_MAX_BYTES, rank, size)
         infos = [None, None]
         dist.all_gather_object(infos, _ONE_SHOT.info())
         _ONE_SHOT.connect(infos[1 - rank])
@@ -195,6 +196,39 @@ def broadcast_pyobj(obj):
     box = [obj]
     dist.broadcast_object_list(box, src=0)
     return box[0]
+
+
+STEP_HEADER = 4096  # bytes: a length and the first of the pickle, which holds a step's commands nearly always
+
+
+def broadcast_step(obj):
+    """`broadcast_pyobj` for the engine loop's per-step commands. On four ranks it rides the RDMA transport, gathering
+    the primary's pickle from a fixed-size header (and the rest, if longer): NCCL's control plane on a ring runs over
+    LAN sockets, about 1 ms a broadcast against about 0.05 ms here. Every rank calls it at the same point of its loop,
+    so its collectives keep the transport's order."""
+    if _GROUP4 is None:
+        return broadcast_pyobj(obj)
+    primary = _TP_INFO.rank == 0
+    data = pickle.dumps(obj) if primary else b""
+    head = torch.zeros(STEP_HEADER, dtype=torch.uint8)
+    if primary:
+        first = data[:STEP_HEADER - 8]
+        head[:8] = torch.frombuffer(bytearray(len(data).to_bytes(8, "little")), dtype=torch.uint8)
+        if first:
+            head[8:8 + len(first)] = torch.frombuffer(bytearray(first), dtype=torch.uint8)
+    got = all_gather(head.cuda())[:STEP_HEADER].cpu().numpy().tobytes()
+    n = int.from_bytes(got[:8], "little")
+    if n > STEP_HEADER - 8:  # every rank joins the second gather; the primary's slice carries the rest
+        rest = torch.zeros(n - (STEP_HEADER - 8), dtype=torch.uint8)
+        if primary:
+            rest.copy_(torch.frombuffer(bytearray(data[STEP_HEADER - 8:]), dtype=torch.uint8))
+        tail = all_gather(rest.cuda())[:rest.numel()].cpu().numpy().tobytes()
+    if primary:
+        return obj
+    data = got[8:8 + min(n, STEP_HEADER - 8)]
+    if n > STEP_HEADER - 8:
+        data += tail
+    return pickle.loads(data)
 
 
 def all_reduce_min(*values: int) -> list[int]:

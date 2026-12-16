@@ -85,15 +85,23 @@ def _physical_ports() -> list[tuple[str, list[str]]]:
     return out
 
 
-def create(max_bytes: int):
-    """TP=2 transport for messages up to `max_bytes`, unconnected: exchange `info()` with the peer, then `connect`."""
+def create(max_bytes: int, rank: int = 0, size: int = 2):
+    """TP=2 transport for messages up to `max_bytes`, unconnected: exchange `info()` with the peer, then `connect`.
+    The devices are the two with an IPv4 RoCE v2 GID. When a rank lacks exactly two, or has more than one cabled port
+    (a ring, whose IPv4 port may lead to another Spark), both ranks probe for the port that reaches the peer and use
+    its RoCE v1 GIDs."""
     gids = {d.name: roce_v2_ipv4_gid(d.name) for d in sorted(_SYSFS.iterdir()) if _port_active(d.name)}
     devices = [name for name, gid in gids.items() if gid is not None]
-    if len(devices) != 2:
-        ports = _physical_ports()
-        if ports:
-            devices = ports[0][1]
-            gids = {d: roce_v1_gid(d) for d in devices}
+    ports = _physical_ports()
+    probe = [None] * size
+    dist.all_gather_object(probe, len(devices) != 2 or len(ports) > 1)
+    if any(probe):  # every rank decides alike: the probe is collective
+        adj = _probe_topology(rank, size, ports, roce_v1_gid)
+        linked = [lp for lp in range(len(ports)) if any(r == 1 - rank for r, _ in adj.get((rank, lp), ()))]
+        if not linked:
+            raise RuntimeError("no ConnectX-7 port reaches the other Spark; set HIBANA_TP_ALLREDUCE=nccl to fall back to NCCL")
+        devices = ports[linked[0]][1]
+        gids = {d: roce_v1_gid(d) for d in devices}
     return _module().OneShot(devices, [gids[d] for d in devices], max_bytes)
 
 
@@ -119,6 +127,7 @@ def _probe_topology(rank: int, size: int, ports: list[tuple[str, list[str]]], gi
                 for rp, (rqpn, rgid, _) in enumerate(all_infos[rr]):
                     probe.send_beacon(lp, rgid, rqpn, payload)
         time.sleep(0.002)
+    dist.barrier()  # every rank has sent: the poll below only drains beacons already on the wire
     hits = probe.poll_beacons(40)
     local_adj: dict[int, set[tuple[int, int]]] = {lp: set() for lp in range(len(primaries))}
     for lp, payload in hits:

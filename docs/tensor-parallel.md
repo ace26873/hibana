@@ -12,8 +12,9 @@ uv run hibana dev tp-draft-head --tp 4 # the vocabulary-parallel draft head agai
 
 `--tp 2` and `--tp 4` are the single-Spark command with the peer Sparks added (`hibana/launch/tp.py`): the same
 settings, preflight, downloads and 3-bit checkpoint, then rank 0 here and ranks `1..tp-1` on the peers:
-`HIBANA_TP_PEERS` (comma-separated ssh targets, or `HIBANA_TP_PEER` for two Sparks), else hosts at the other end of
-RoCE links that answer ssh. Before each serve it mirrors the checkout to each peer in parallel (`rsync --delete`, `.git`
+`HIBANA_TP_PEER` for two Sparks (it wins over `HIBANA_TP_PEERS`, so a config naming four Sparks still serves two),
+`HIBANA_TP_PEERS` (comma-separated ssh targets), else hosts at the other end of RoCE links that answer ssh. A
+4-Spark ring shows rank 0 only its two neighbors, so `--tp 4` on a ring needs `HIBANA_TP_PEERS`. Before each serve it mirrors the checkout to each peer in parallel (`rsync --delete`, `.git`
 included: it replaces whatever is at that path there), syncs each peer's Python environment (`uv sync --frozen`; uv is
 copied there if missing), and copies the model, draft and 3-bit checkpoint (rsync copies only what changed). Paths
 inside `$HOME` map onto each peer's own `$HOME`, so peers may run under different usernames (`user@host`). Every rank
@@ -97,12 +98,15 @@ ring, where bandwidth sets the time.
 Four ranks (`--tp 4`) auto-discover the physical ConnectX-7 topology at startup with UD beacons (`LinkProbe`):
 - **Switched fabric (all-to-all mesh):** 1-hop simultaneous RDMA writes to all three peers across both PCIe halves.
 - **Direct-cabled 4-Spark ring (no switch, two 200 Gbps QSFP ports per Spark):** works out of the box over RoCE v1
-  (no root or QSFP IPv4 setup required; control-plane collectives use the LAN socket interface). Decode-sized messages
+  (no root or QSFP IPv4 setup required; NCCL's control-plane collectives use the LAN socket interface, and the
+  engine loop's per-step command broadcast rides the RDMA transport instead: about 0.05 ms against 1 ms on NCCL's
+  sockets). Decode-sized messages
   (< 512 KiB) and `all_gather` take a 2-hop cut-through bidirectional ring (14.0 us at 10 KiB, 19.6 us at 40 KiB,
   41.1 us at 160 KiB inside a CUDA graph, summing in canonical rank order `0..3` so every rank holds identical bits).
   Large prefill all-reduces (>= 512 KiB) switch to a bidirectional ring reduce-scatter plus 3-hop cut-through
   all-gather, halving wire traffic from `3.0x M` to `1.5x M` per Spark (`455 us` / `9.2 GB/s` at 4 MiB, `2.38 ms` at
-  20 MiB).
+  20 MiB). Each hop of the reduce-scatter rounds its partial sum to BF16, as NCCL's ring does: every rank still holds
+  the same bits, which can differ from the FP32 rank-order sum by those roundings.
 
 The transport costs one busy CPU core per rank. `hibana dev tp-comm [--tp 2|4]` measures RDMA against NCCL.
 
