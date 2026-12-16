@@ -33,7 +33,12 @@ class Shape:
     max_rows: int  # calls up to this many rows take the kernel (<= MAX_ROWS); past it the tuned CUTLASS tactic is faster
 
 
-SHAPES = {"qwen4": Shape(256, 2048, 512, 8, 40), "flashnext": Shape(512, 2560, 640, 10, 7)}
+SHAPES = {
+    "qwen4": Shape(256, 2048, 512, 8, 40),
+    "qwen4-tp2": Shape(256, 2048, 256, 8, 40),
+    "qwen4-tp4": Shape(256, 2048, 128, 8, 40),
+    "flashnext": Shape(512, 2560, 640, 10, 7),
+}
 assert all(s.max_rows <= MAX_ROWS for s in SHAPES.values())
 
 
@@ -50,8 +55,8 @@ def _module():
 
 
 def supports(w13: torch.Tensor, w2: torch.Tensor, topk: int) -> Shape | None:
-    """The shape of these whole experts (uint8 w13 [E, 2I, H/2], w2 [E, H, I/2]) if the kernel is built for it, else
-    None (a tensor-parallel half, or another model)."""
+    """The shape of these experts (uint8 w13 [E, 2I, H/2], w2 [E, H, I/2]) if the kernel is built for it, else
+    None (an unsupported tensor-parallel slice, or another model)."""
     for s in SHAPES.values():
         if (w13.dtype == w2.dtype == torch.uint8 and tuple(w13.shape) == (s.experts, 2 * s.inter, s.hidden // 2)
                 and tuple(w2.shape) == (s.experts, s.hidden, s.inter // 2) and topk <= s.topk):

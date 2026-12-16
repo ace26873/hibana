@@ -31,7 +31,8 @@
 constexpr int NDEV = 2;     // two PCIe Gen5 x4 halves per ConnectX-7 physical port
 constexpr int NSLOT = 8;    // enough slots for 4-step RS+AG without slot reuse
 constexpr int BLOCKS = 32;  // at most; all resident at once
-constexpr size_t RING_BW_MIN_BYTES = 512ull << 10;  // >= 512 KiB: bidirectional RS+AG (1.5x M vs 3.0x M wire traffic)
+constexpr size_t RING_PIPE_MIN_BYTES = 16ull << 10;  // >= 16 KiB: pipeline Hop-1 quarters so Hop-2 starts before Hop-1 finishes
+constexpr size_t RING_BW_MIN_BYTES = 512ull << 10;   // >= 512 KiB: bidirectional RS+AG (1.5x M vs 3.0x M wire traffic)
 constexpr uint32_t PROBE_QKEY = 0x11111111u;
 // A peer this late is gone: trap rather than hang. NCCL's default in torch, since a rank can legitimately wait
 // minutes for another (a cold kernel cache compiling on one side at startup).
@@ -362,8 +363,8 @@ __global__ void recv_add_fp32_4_kernel(float* x, const uint8_t* base, size_t slo
 }
 
 __global__ void recv_gather_4_kernel(uint8_t* out, const uint8_t* x, const uint8_t* base, size_t slot_bytes, size_t bytes,
-                                     int nflags, int flag_stride, int r0, int r1, int r2, int r3, const uint64_t* seq_dev,
-                                     const uint64_t* flags, uint64_t* go) {
+                                     size_t row_bytes, int nflags, int flag_stride, int r0, int r1, int r2, int r3,
+                                     const uint64_t* seq_dev, const uint64_t* flags, uint64_t* go) {
   const uint64_t seq = *seq_dev;
   const int slot = seq % NSLOT;
   wait_flags(nflags, flag_stride, slot, seq, flags, go);
@@ -375,22 +376,72 @@ __global__ void recv_gather_4_kernel(uint8_t* out, const uint8_t* x, const uint8
       r3 == 0 ? x : base + r3 * region_stride + slot * slot_bytes,
   };
   const int regs[4] = {r0, r1, r2, r3};
-  if ((bytes & 15) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0) {
-    const size_t nvec = bytes >> 4;
-    for (int k = 0; k < 4; ++k) {
-      uint4* dst = reinterpret_cast<uint4*>(out + k * bytes);
-      const uint4* src = reinterpret_cast<const uint4*>(ptrs[k]);
-      const bool local = regs[k] == 0;
-      for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < nvec; i += (size_t)gridDim.x * blockDim.x) {
-        dst[i] = local ? src[i] : __ldcv(&src[i]);
+  const bool by_row = row_bytes > 0 && row_bytes < bytes;
+  if (!by_row) {
+    if ((bytes & 15) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0) {
+      const size_t nvec = bytes >> 4;
+      for (int k = 0; k < 4; ++k) {
+        uint4* dst = reinterpret_cast<uint4*>(out + k * bytes);
+        const uint4* src = reinterpret_cast<const uint4*>(ptrs[k]);
+        const bool local = regs[k] == 0;
+        for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < nvec; i += (size_t)gridDim.x * blockDim.x) {
+          dst[i] = local ? src[i] : __ldcv(&src[i]);
+        }
+      }
+    } else {
+      for (int k = 0; k < 4; ++k) {
+        uint8_t* dst = out + k * bytes;
+        const uint8_t* src = ptrs[k];
+        for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < bytes; i += (size_t)gridDim.x * blockDim.x) {
+          dst[i] = src[i];
+        }
+      }
+    }
+    return;
+  }
+  if ((row_bytes & 15) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0) {
+    const size_t row_vec = row_bytes >> 4;
+    const size_t nrows = bytes / row_bytes;
+    const size_t out_row_vec = row_vec * 4;
+    uint4* dst = reinterpret_cast<uint4*>(out);
+    const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride_t = (size_t)gridDim.x * blockDim.x;
+    if (row_vec >= 256) {
+      for (int k = 0; k < 4; ++k) {
+        const uint4* src = reinterpret_cast<const uint4*>(ptrs[k]);
+        const bool local = regs[k] == 0;
+        const size_t col_off = k * row_vec;
+        for (size_t r = 0; r < nrows; ++r) {
+          const uint4* srow = src + r * row_vec;
+          uint4* drow = dst + r * out_row_vec + col_off;
+          for (size_t c = tid; c < row_vec; c += stride_t) {
+            drow[c] = local ? srow[c] : __ldcv(&srow[c]);
+          }
+        }
+      }
+    } else {
+      const uint32_t nvec = static_cast<uint32_t>(bytes >> 4);
+      const uint32_t rv = static_cast<uint32_t>(row_vec);
+      for (int k = 0; k < 4; ++k) {
+        const uint4* src = reinterpret_cast<const uint4*>(ptrs[k]);
+        const bool local = regs[k] == 0;
+        const size_t col_off = k * row_vec;
+        for (uint32_t i = static_cast<uint32_t>(tid); i < nvec; i += static_cast<uint32_t>(stride_t)) {
+          const uint32_t r = i / rv;
+          const uint32_t c = i - r * rv;
+          dst[static_cast<size_t>(r) * out_row_vec + col_off + c] = local ? src[i] : __ldcv(&src[i]);
+        }
       }
     }
   } else {
+    const size_t out_row_bytes = row_bytes * 4;
     for (int k = 0; k < 4; ++k) {
-      uint8_t* dst = out + k * bytes;
       const uint8_t* src = ptrs[k];
+      const size_t col_off = k * row_bytes;
       for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < bytes; i += (size_t)gridDim.x * blockDim.x) {
-        dst[i] = src[i];
+        const size_t r = i / row_bytes;
+        const size_t c = i - r * row_bytes;
+        out[r * out_row_bytes + col_off + c] = src[i];
       }
     }
   }
@@ -932,11 +983,13 @@ class Group4 {
     }
   }
 
-  void all_gather(torch::Tensor out, torch::Tensor x) {
+  void all_gather(torch::Tensor out, torch::Tensor x, int64_t row_bytes = 0) {
     TORCH_CHECK(x.is_cuda() && x.is_contiguous() && out.is_cuda() && out.is_contiguous(), "contiguous CUDA tensors");
     const size_t bytes = x.numel() * x.element_size();
     TORCH_CHECK(bytes > 0 && (int64_t)bytes <= max_bytes_, "size");
     TORCH_CHECK((size_t)(out.numel() * out.element_size()) == 4 * bytes, "out must be 4x input bytes");
+    const size_t rbytes = row_bytes > 0 ? static_cast<size_t>(row_bytes) : bytes;
+    TORCH_CHECK(rbytes <= bytes && (bytes % rbytes) == 0, "row_bytes must divide input bytes");
     const int threads = 256;
     const size_t work = std::max<size_t>(1, (bytes + 15) >> 4);
     const int blocks = (int)std::min<size_t>(BLOCKS, (work + threads - 1) / threads);
@@ -947,8 +1000,8 @@ class Group4 {
                                                       state_, reinterpret_cast<unsigned*>(state_ + 1),
                                                       doorbell(base), sizes(base), ops(base));
     recv_gather_4_kernel<<<blocks, threads, 0, stream>>>(
-        static_cast<uint8_t*>(out.data_ptr()), static_cast<const uint8_t*>(x.data_ptr()), base, max_bytes_, bytes, wait_n, nflags_,
-        rank_order_[0], rank_order_[1], rank_order_[2], rank_order_[3],
+        static_cast<uint8_t*>(out.data_ptr()), static_cast<const uint8_t*>(x.data_ptr()), base, max_bytes_, bytes, rbytes,
+        wait_n, nflags_, rank_order_[0], rank_order_[1], rank_order_[2], rank_order_[3],
         state_, flags(base), state_ + 2);
   }
 
@@ -1000,6 +1053,31 @@ class Group4 {
     if (ibv_post_send(qp_[q], wr, &bad)) throw std::runtime_error("ibv_post_send");
   }
 
+  void post_write_flag_pair(int q, int d, uint64_t laddr0, uint32_t len0, uint64_t raddr0, uint64_t rflag0,
+                            uint64_t laddr1, uint32_t len1, uint64_t raddr1, uint64_t rflag1, uint32_t rkey,
+                            uint64_t seq, bool signaled) {
+    uint64_t value = seq;
+    ibv_sge sge[4] = {
+        {laddr0, len0, mr_[d]->lkey},
+        {reinterpret_cast<uint64_t>(&value), 8, 0},
+        {laddr1, len1, mr_[d]->lkey},
+        {reinterpret_cast<uint64_t>(&value), 8, 0},
+    };
+    ibv_send_wr wr[4]{}, *bad = nullptr;
+    const uint64_t raddrs[4] = {raddr0, rflag0, raddr1, rflag1};
+    for (int i = 0; i < 4; ++i) {
+      wr[i].opcode = IBV_WR_RDMA_WRITE;
+      wr[i].sg_list = &sge[i];
+      wr[i].num_sge = 1;
+      wr[i].wr.rdma.remote_addr = raddrs[i];
+      wr[i].wr.rdma.rkey = rkey;
+      if (i < 3) wr[i].next = &wr[i + 1];
+    }
+    wr[1].send_flags = IBV_SEND_INLINE;
+    wr[3].send_flags = IBV_SEND_INLINE | (signaled ? IBV_SEND_SIGNALED : 0);
+    if (ibv_post_send(qp_[q], wr, &bad)) throw std::runtime_error("ibv_post_send");
+  }
+
   void reap_cqs() {
     ibv_wc wc[16];
     for (int d = 0; d < ndev_; ++d) ibv_poll_cq(cq_[d], 16, wc);
@@ -1014,7 +1092,7 @@ class Group4 {
     const size_t stride = NSLOT * max_bytes_;
     const uint64_t flags_off = 4 * stride;
     uint64_t seq = 1, posted = 0;
-    bool sent_hop1 = false;
+    bool sent_hop1 = false, pipe_op0 = false;
     bool fwd2_l2r[NDEV]{}, fwd2_r2l[NDEV]{}, fwd3_l2r[NDEV]{}, fwd3_r2l[NDEV]{};
     uint64_t cur_op = 0, xfer = 0, half = 0, qtr = 0;
 
@@ -1035,18 +1113,48 @@ class Group4 {
           xfer = std::max<uint64_t>(64, (raw + 63) & ~63ULL);
           half = xfer >> 1;
           qtr = xfer >> 2;
-          for (int h = 0; h < NDEV; ++h) {
-            post_write_flag(h, h, src_base + h * half, (uint32_t)half,
-                            peers_[0].addr + 2 * stride + slot * max_bytes_ + h * half,
-                            peers_[0].addr + flags_off + (slot * 12 + 2 + h) * 8, peers_[0].rkey[2 + h], seq, sig);
+          pipe_op0 = (xfer >= RING_PIPE_MIN_BYTES);
+          if (pipe_op0) {
+            // Send the forwarded half first across both PCIe halves (flags 8..11) and chain the remaining half
+            // (flags 0..3) in the same doorbell so neighbors start Hop 2 while Hop 1's second half is still in flight.
+            for (int h = 0; h < NDEV; ++h) {
+              post_write_flag_pair(
+                  h, h,
+                  src_base + half + h * qtr, (uint32_t)qtr,
+                  peers_[0].addr + 2 * stride + slot * max_bytes_ + half + h * qtr,
+                  peers_[0].addr + flags_off + (slot * 12 + 10 + h) * 8,
+                  src_base + h * qtr, (uint32_t)qtr,
+                  peers_[0].addr + 2 * stride + slot * max_bytes_ + h * qtr,
+                  peers_[0].addr + flags_off + (slot * 12 + 2 + h) * 8,
+                  peers_[0].rkey[2 + h], seq, sig);
+            }
+            for (int h = 0; h < NDEV; ++h) {
+              post_write_flag_pair(
+                  2 + h, 2 + h,
+                  src_base + h * qtr, (uint32_t)qtr,
+                  peers_[1].addr + 1 * stride + slot * max_bytes_ + h * qtr,
+                  peers_[1].addr + flags_off + (slot * 12 + 8 + h) * 8,
+                  src_base + half + h * qtr, (uint32_t)qtr,
+                  peers_[1].addr + 1 * stride + slot * max_bytes_ + half + h * qtr,
+                  peers_[1].addr + flags_off + (slot * 12 + h) * 8,
+                  peers_[1].rkey[h], seq, sig);
+            }
+            sent_hop1 = true;
+            fwd3_l2r[0] = fwd3_l2r[1] = fwd3_r2l[0] = fwd3_r2l[1] = true;
+          } else {
+            for (int h = 0; h < NDEV; ++h) {
+              post_write_flag(h, h, src_base + h * half, (uint32_t)half,
+                              peers_[0].addr + 2 * stride + slot * max_bytes_ + h * half,
+                              peers_[0].addr + flags_off + (slot * 12 + 2 + h) * 8, peers_[0].rkey[2 + h], seq, sig);
+            }
+            for (int h = 0; h < NDEV; ++h) {
+              post_write_flag(2 + h, 2 + h, src_base + h * half, (uint32_t)half,
+                              peers_[1].addr + 1 * stride + slot * max_bytes_ + h * half,
+                              peers_[1].addr + flags_off + (slot * 12 + h) * 8, peers_[1].rkey[h], seq, sig);
+            }
+            sent_hop1 = true;
+            fwd2_l2r[1] = fwd2_r2l[1] = fwd3_l2r[0] = fwd3_l2r[1] = fwd3_r2l[0] = fwd3_r2l[1] = true;
           }
-          for (int h = 0; h < NDEV; ++h) {
-            post_write_flag(2 + h, 2 + h, src_base + h * half, (uint32_t)half,
-                            peers_[1].addr + 1 * stride + slot * max_bytes_ + h * half,
-                            peers_[1].addr + flags_off + (slot * 12 + h) * 8, peers_[1].rkey[h], seq, sig);
-          }
-          sent_hop1 = true;
-          fwd2_l2r[1] = fwd2_r2l[1] = fwd3_l2r[0] = fwd3_l2r[1] = fwd3_r2l[0] = fwd3_r2l[1] = true;
         } else {
           // cur_op == 1 (1-hop RS step) or cur_op == 2 (3-hop cut-through AG):
           // SEND[0..C) goes clockwise to R.RECV_LEFT[0..C); SEND[C..2C) goes ccw to L.RECV_RIGHT[0..C).
@@ -1072,25 +1180,46 @@ class Group4 {
       }
 
       if (cur_op == 0) {
-        if (!fwd2_l2r[0] && flg[slot * 12 + 0] == seq) {
-          std::atomic_thread_fence(std::memory_order_acquire);
-          const uint64_t src_base = reinterpret_cast<uint64_t>(base + 1 * stride + slot * max_bytes_);
+        if (pipe_op0) {
           for (int h = 0; h < NDEV; ++h) {
-            post_write_flag(2 + h, 2 + h, src_base + h * qtr, (uint32_t)qtr,
-                            peers_[1].addr + 3 * stride + slot * max_bytes_ + h * qtr,
-                            peers_[1].addr + flags_off + (slot * 12 + 4 + h) * 8, peers_[1].rkey[h], seq, sig);
+            if (!fwd2_l2r[h] && flg[slot * 12 + 8 + h] == seq) {
+              std::atomic_thread_fence(std::memory_order_acquire);
+              const uint64_t src_base = reinterpret_cast<uint64_t>(base + 1 * stride + slot * max_bytes_);
+              post_write_flag(2 + h, 2 + h, src_base + h * qtr, (uint32_t)qtr,
+                              peers_[1].addr + 3 * stride + slot * max_bytes_ + h * qtr,
+                              peers_[1].addr + flags_off + (slot * 12 + 4 + h) * 8, peers_[1].rkey[h], seq, sig);
+              fwd2_l2r[h] = true;
+            }
+            if (!fwd2_r2l[h] && flg[slot * 12 + 10 + h] == seq) {
+              std::atomic_thread_fence(std::memory_order_acquire);
+              const uint64_t src_base = reinterpret_cast<uint64_t>(base + 2 * stride + slot * max_bytes_ + half);
+              post_write_flag(h, h, src_base + h * qtr, (uint32_t)qtr,
+                              peers_[0].addr + 3 * stride + slot * max_bytes_ + half + h * qtr,
+                              peers_[0].addr + flags_off + (slot * 12 + 6 + h) * 8, peers_[0].rkey[2 + h], seq, sig);
+              fwd2_r2l[h] = true;
+            }
           }
-          fwd2_l2r[0] = true;
-        }
-        if (!fwd2_r2l[0] && flg[slot * 12 + 3] == seq) {
-          std::atomic_thread_fence(std::memory_order_acquire);
-          const uint64_t src_base = reinterpret_cast<uint64_t>(base + 2 * stride + slot * max_bytes_ + half);
-          for (int h = 0; h < NDEV; ++h) {
-            post_write_flag(h, h, src_base + h * qtr, (uint32_t)qtr,
-                            peers_[0].addr + 3 * stride + slot * max_bytes_ + half + h * qtr,
-                            peers_[0].addr + flags_off + (slot * 12 + 6 + h) * 8, peers_[0].rkey[2 + h], seq, sig);
+        } else {
+          if (!fwd2_l2r[0] && flg[slot * 12 + 0] == seq) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t src_base = reinterpret_cast<uint64_t>(base + 1 * stride + slot * max_bytes_);
+            for (int h = 0; h < NDEV; ++h) {
+              post_write_flag(2 + h, 2 + h, src_base + h * qtr, (uint32_t)qtr,
+                              peers_[1].addr + 3 * stride + slot * max_bytes_ + h * qtr,
+                              peers_[1].addr + flags_off + (slot * 12 + 4 + h) * 8, peers_[1].rkey[h], seq, sig);
+            }
+            fwd2_l2r[0] = true;
           }
-          fwd2_r2l[0] = true;
+          if (!fwd2_r2l[0] && flg[slot * 12 + 3] == seq) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t src_base = reinterpret_cast<uint64_t>(base + 2 * stride + slot * max_bytes_ + half);
+            for (int h = 0; h < NDEV; ++h) {
+              post_write_flag(h, h, src_base + h * qtr, (uint32_t)qtr,
+                              peers_[0].addr + 3 * stride + slot * max_bytes_ + half + h * qtr,
+                              peers_[0].addr + flags_off + (slot * 12 + 6 + h) * 8, peers_[0].rkey[2 + h], seq, sig);
+            }
+            fwd2_r2l[0] = true;
+          }
         }
       } else if (cur_op == 2) {
         // 3-hop cut-through AG: forward each PCIe half independently as soon as its flag lands.
@@ -1219,5 +1348,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("max_bytes", &Group4::max_bytes)
       .def("mode", &Group4::mode)
       .def("all_reduce", &Group4::all_reduce)
-      .def("all_gather", &Group4::all_gather);
+      .def("all_gather", &Group4::all_gather, py::arg("out"), py::arg("x"), py::arg("row_bytes") = 0);
 }

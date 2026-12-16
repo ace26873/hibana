@@ -424,15 +424,15 @@ class _Snapshot:
         return {n: self.t[n] for n in names}
 
 
-@functools.lru_cache(maxsize=2)
-def _moe_layer(name: str):
+@functools.lru_cache(maxsize=4)
+def _moe_layer(name: str, tp: int = 1):
     """A Qwen4 or Flash-Next MoE layer through its constructor: random NVFP4 codes, block scales over several octaves
     (FP32 sums round), global and input scales at the checkpoint's magnitudes (activations and the intermediate fill the
     E4M3 block scales' range), FP8 shared expert, the fast profile's expert sharing."""
     from hibana.model.flashnext.linear import TrunkLinear
     from hibana.model.flashnext.moe import MoeLayer
     from hibana.target import TARGETS
-    target = TARGETS[name]
+    target = TARGETS[name].shard(tp) if tp > 1 else TARGETS[name]
     e, h, i = target.num_experts, target.hidden_size, target.moe_intermediate_size
     g = torch.Generator(device="cuda").manual_seed(4)
     p = "mlp"
@@ -596,15 +596,17 @@ def test_nvfp4_moe_paths_bitwise(name, rows, layout, sharing, monkeypatch):
         assert torch.equal(_bits(full[named]), _bits(one[named])) and torch.equal(_bits(full[named]), _bits(pairs))
 
 
-@pytest.mark.parametrize("name", ["qwen4", "flashnext"])
-def test_nvfp4_moe_pairs_bitwise(name):
+@pytest.mark.parametrize("name,tp", [("qwen4", 1), ("qwen4", 2), ("qwen4", 4), ("flashnext", 1)])
+def test_nvfp4_moe_pairs_bitwise(name, tp):
     """`nvfp4_moe` at its row limit on ids routing rarely gives: one expert named by every row (several passes), a row
     naming an expert twice, the first and last expert (the plan bitmap's ends), and empty slots (id E). Each named
     pair equals CUTLASS's alone, bit for bit; an empty slot's row of the output is never written. Red when the plan
     drops a bitmap word's end, an expert's second pass rereads or skips pairs, a row's repeated expert loses a pair, or
     an empty slot is written."""
     from hibana.kernels import nvfp4_moe
-    layer = _moe_layer(name)
+    layer = _moe_layer(name, tp)
+    expected_key = name if tp == 1 else f"{name}-tp{tp}"
+    assert nvfp4_moe.supports(layer.w13, layer.w2, layer.topk) == nvfp4_moe.SHAPES[expected_key]
     rows, e = nvfp4_moe.MAX_ROWS, layer.experts
     g = torch.Generator(device="cuda").manual_seed(11)
     ids = torch.randint(1, e - 1, (rows, layer.topk), device="cuda", generator=g, dtype=torch.int32)
