@@ -47,14 +47,19 @@ REPLICATED = Shard()
 @dataclass(frozen=True)
 class ColumnParallel(Shard):
     parts: tuple[int, ...]  # this rank's rows of each fused block
+    repeat: tuple[int, ...] | None = None  # ranks sharing each block's slice (None: 1, split across all ranks)
 
     def rows(self, t: torch.Tensor, unit: int = 1) -> torch.Tensor:
         tp = get_tp_info()
         if tp.size == 1:
             return t
         local = [div_even(p, unit) for p in self.parts]
-        blocks = t.split([p * tp.size for p in local])
-        return torch.cat([b[tp.rank * p:(tp.rank + 1) * p] for b, p in zip(blocks, local)])
+        repeats = self.repeat or (1,) * len(local)
+        if len(repeats) != len(local):
+            raise ValueError(f"repeat length {len(repeats)} does not match parts length {len(local)}")
+        shards = [div_even(tp.size, r) for r in repeats]
+        blocks = t.split([p * s for p, s in zip(local, shards)])
+        return torch.cat([b[(tp.rank // r) * p:(tp.rank // r + 1) * p] for b, p, r in zip(blocks, local, repeats)])
 
 
 @dataclass(frozen=True)

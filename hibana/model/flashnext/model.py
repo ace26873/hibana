@@ -240,14 +240,14 @@ class FlashNext:
         missing = sorted(set(names) - set(linears))
         if missing:
             raise ValueError(f"calibrated names not in this model: {missing[:4]}")
-        # a part the 3-bit format cannot hold (the shared down's 320 columns)
-        skipped = [name for name in names if linears[name].shard is ROW_PARALLEL and linears[name].in_features % 128]
+        # parts the 3-bit kernel's 128x128 tiles cannot hold (shared_down at TP=2/4, shared_gate_up at TP=4)
+        skipped = [name for name in names if linears[name].in_features % 128 or linears[name].out_features % 128]
         loads = [(name, linears[name], linears[name].shard) for name in names if name not in skipped]
         for (_, lin, _), w3 in zip(loads, calibrated.load_many(loads)):
             lin.w3 = w3
         if log:
             log(f"  w3: {len(names) - len(skipped)} calibrated trunk matrices from {calibrated.directory}"
-                + (f"; {len(skipped)} tensor-parallel parts stay FP8 (input width not a multiple of 128)" if skipped else ""))
+                + (f"; {len(skipped)} tensor-parallel parts stay FP8 (shape not a multiple of 128)" if skipped else ""))
         return calibrated.identity
 
     def forward_extras(self):

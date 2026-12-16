@@ -36,8 +36,9 @@ class DistributedInfo:
 
 _TP_INFO = DistributedInfo(0, 1)
 _ONE_SHOT = None  # the RDMA one-shot all-reduce between two ranks
-# Above 4 MiB NCCL's ring keeps up (a tie at 8 MiB, ahead at a 20 MiB prefill chunk); below, the one-shot is 2.5-5x
-# faster (profiling/tp_comm.py): decode and verification at up to 25 x 16 rows, prefill chunks of up to 409 tokens.
+_GROUP4 = None    # the 4-rank RDMA ring or mesh transport (all-reduce and all-gather)
+# Above 4 MiB NCCL's ring keeps up on two Sparks (a tie at 8 MiB, ahead at a 20 MiB prefill chunk); below, the one-shot
+# is 2.5-5x faster (profiling/tp_comm.py): decode and verification at up to 25 x 16 rows, prefill chunks of up to 409 tokens.
 ONE_SHOT_MAX_BYTES = 4 << 20
 
 
@@ -52,8 +53,8 @@ def get_tp_info() -> DistributedInfo:
 
 def init_distributed(rank: int, size: int, address: str, allreduce: str = "rdma") -> None:
     """Join the tensor-parallel group whose primary rank listens on `address` (host:port). `allreduce` "nccl" runs
-    every all-reduce on NCCL, as vLLM does; "rdma" takes the one-shot for decode-sized ones between two ranks."""
-    global _ONE_SHOT
+    every collective on NCCL, as vLLM does; "rdma" takes the RDMA transport (2-rank one-shot or 4-rank ring/mesh)."""
+    global _ONE_SHOT, _GROUP4
     set_tp_info(rank, size)
     torch.cuda.set_device(0)
     dist.init_process_group("nccl", init_method=f"tcp://{address}", rank=rank, world_size=size,
@@ -63,6 +64,8 @@ def init_distributed(rank: int, size: int, address: str, allreduce: str = "rdma"
         infos = [None, None]
         dist.all_gather_object(infos, _ONE_SHOT.info())
         _ONE_SHOT.connect(infos[1 - rank])
+    elif size == 4 and allreduce == "rdma":
+        _GROUP4 = rdma_oneshot.create_group4(rank, size, ONE_SHOT_MAX_BYTES)
     if size > 1:
         _watch_peers(rank, size, address)
 
@@ -124,11 +127,35 @@ def div_even(n: int, size: int) -> int:
     return n // size
 
 
+def uses_rdma_allreduce(nbytes: int) -> bool:
+    """Whether `all_reduce` takes the RDMA transport for a BF16 tensor of `nbytes` bytes."""
+    if _ONE_SHOT is not None:
+        return nbytes <= ONE_SHOT_MAX_BYTES
+    if _GROUP4 is not None:
+        # On a direct-cabled 4-Spark ring (mode 1), NCCL uses LAN sockets so RDMA carries all sizes (chunked > 4 MiB).
+        return _GROUP4.mode() == 1 or nbytes <= ONE_SHOT_MAX_BYTES
+    return False
+
+
 def all_reduce(x: torch.Tensor) -> torch.Tensor:
-    """The sum of every rank's partial `x`, in place: the one-shot for decode-sized BF16 tensors between two ranks,
-    NCCL's ring otherwise (prefill chunks, where bandwidth rather than latency sets the time)."""
-    if _ONE_SHOT is not None and x.dtype == torch.bfloat16 and x.numel() * x.element_size() <= ONE_SHOT_MAX_BYTES:
+    """The sum of every rank's partial `x`, in place: RDMA one-shot/ring where supported, NCCL otherwise."""
+    nbytes = x.numel() * x.element_size()
+    if nbytes == 0 or _TP_INFO.size == 1:
+        return x
+    if _ONE_SHOT is not None and x.dtype == torch.bfloat16 and nbytes <= ONE_SHOT_MAX_BYTES:
         _ONE_SHOT.all_reduce(x)
+    elif _GROUP4 is not None and x.is_cuda and x.dtype in (torch.bfloat16, torch.float32) and (
+            _GROUP4.mode() == 1 or nbytes <= ONE_SHOT_MAX_BYTES):
+        max_b = _GROUP4.max_bytes()
+        if nbytes <= max_b and x.is_contiguous():
+            _GROUP4.all_reduce(x)
+        else:
+            flat = x.contiguous().view(-1)
+            step = max_b // x.element_size()
+            for start in range(0, flat.numel(), step):
+                _GROUP4.all_reduce(flat[start:start + step])
+            if not x.is_contiguous():
+                x.copy_(flat.view_as(x))
     elif _TP_INFO.size > 1:
         dist.all_reduce(x)
     return x
@@ -138,8 +165,26 @@ def all_gather(x: torch.Tensor) -> torch.Tensor:
     """Every rank's `x` [..., N] concatenated in rank order along the last dimension: [..., size * N]."""
     if _TP_INFO.size == 1:
         return x
-    out = x.new_empty((_TP_INFO.size, *x.shape))
-    dist.all_gather_single(out, x.contiguous())
+    if x.numel() == 0:
+        return x.new_empty((*x.shape[:-1], _TP_INFO.size * x.shape[-1]))
+    x_c = x.contiguous()
+    out = x_c.new_empty((_TP_INFO.size, *x_c.shape))
+    nbytes = x_c.numel() * x_c.element_size()
+    if _GROUP4 is not None and x_c.is_cuda and (_GROUP4.mode() == 1 or nbytes <= ONE_SHOT_MAX_BYTES):
+        max_b = _GROUP4.max_bytes()
+        if nbytes <= max_b:
+            _GROUP4.all_gather(out, x_c)
+        else:
+            flat = x_c.view(-1)
+            out_flat = out.view(_TP_INFO.size, -1)
+            step = max_b // x_c.element_size()
+            for start in range(0, flat.numel(), step):
+                part = flat[start:start + step].contiguous()
+                gathered = part.new_empty((_TP_INFO.size, part.numel()))
+                _GROUP4.all_gather(gathered, part)
+                out_flat[:, start:start + part.numel()].copy_(gathered)
+    else:
+        dist.all_gather_single(out, x_c)
     return out.movedim(0, -2).reshape(*x.shape[:-1], _TP_INFO.size * x.shape[-1])
 
 
