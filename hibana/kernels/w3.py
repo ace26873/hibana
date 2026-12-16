@@ -91,6 +91,20 @@ class W3Weight:
         return self.planes.shape[2]
 
 
+def pad_rows(weight: W3Weight, multiple: int = 128) -> W3Weight:
+    """`weight` with zero rows appended up to a multiple of `multiple` output rows (the kernels' row blocks): a
+    tensor-parallel rank's share of a fused projection (Nemotron's Mamba in_proj, 4640 rows at TP=4) need not divide.
+    The padded rows compute zeros; the caller keeps the first `out_features` columns (`ops.fp8_linear`)."""
+    n = -(-weight.out_features // multiple) * multiple
+    if n == weight.out_features:
+        return weight
+    extra = (n - weight.out_features) // 32
+    pad = lambda t: torch.cat([t, t.new_zeros((extra, *t.shape[1:]))])  # noqa: E731
+    return replace(weight, planes=pad(weight.planes), scales=pad(weight.scales),
+                               row_scale=torch.cat([weight.row_scale, weight.row_scale.new_zeros(n - weight.out_features)]),
+                               out_features=n)
+
+
 def interleave_rows(weight: W3Weight, block: int) -> W3Weight:
     """`weight`'s rows in `modelopt.pair_order` (an MLP's gate|up interleaved in blocks of `block`, a multiple of 32):
     the planes and scales move in whole 32-row tiles."""

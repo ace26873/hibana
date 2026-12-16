@@ -240,7 +240,8 @@ class Nemotron:
         from hibana.kernels import w3
         for (_, lin, _), copy in zip(loads, calibrated.load_many(loads)):
             # the narrow kernel's 64 rows, as measured (the wide kernel's table is the 27B's, as for Flash-Next's trunk)
-            lin.w3, lin.w3_rows = copy, w3.NARROW_ROWS
+            # a tensor-parallel share's rows need not fill the kernel's 128-row blocks (Mamba in_proj: 4640 at TP=4)
+            lin.w3, lin.w3_rows = w3.pad_rows(copy), w3.NARROW_ROWS
         torch.cuda.synchronize()
         if log:
             fp8 = [name for name in linears if name not in calibrated.weights]
