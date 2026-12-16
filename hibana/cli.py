@@ -85,6 +85,7 @@ def run_engine(args, parser) -> int:
     """Serve with explicit settings; whatever is not given resolves as `hibana serve` would (the environment holds the rest)."""
     from hibana import target as targets
     from hibana.distributed import broadcast_pyobj, close_distributed, init_distributed
+    from hibana.engine.config import rehome
     from hibana.engine import config as engine_config
     from hibana.proposers.factory import MAX_DEPTHS
 
@@ -103,6 +104,11 @@ def run_engine(args, parser) -> int:
             parser.error("HIBANA_TP_ALLREDUCE must be rdma or nccl")
         init_distributed(args.tp_rank, args.tp, args.tp_address, cfg.tp_allreduce)
         cfg = broadcast_pyobj(cfg)  # every rank serves with the primary's environment, not its own
+        primary_home, home = broadcast_pyobj(str(Path.home())), str(Path.home())
+        cfg = cfg.remap_home(primary_home, home)
+        for attr in ("traces", "draft"):
+            if isinstance(getattr(args, attr, None), str):
+                setattr(args, attr, rehome(getattr(args, attr), primary_home, home))
     if args.spec is None:
         env = cfg.spec
         args.spec = int(env) if env not in (None, "", "auto") else {"mtp": 3}.get(args.proposer, MAX_DEPTHS[args.proposer])
@@ -181,7 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name in PROFILE_NAMES:
         g.add_argument(f"--{name}", dest="profile", action="store_const", const=name, help=PROFILE_HELP[name])
     p.add_argument("-d", "--detach", action="store_true", help="run as a user systemd service (hibana stop | status | logs)")
-    p.add_argument("--tp", type=int, choices=(1, 2), default=1, help="2: tensor-parallel on two DGX Sparks (docs/tensor-parallel.md)")
+    p.add_argument("--tp", type=int, choices=(1, 2, 4), default=1, help="2 or 4: tensor-parallel on 2 or 4 DGX Sparks (docs/tensor-parallel.md)")
     p.add_argument("--port", type=int, default=None, help="default: 30001 for the 27B, 30004 for Flash-Next, 30005 for Nemotron Super, 30006 for Bolt, 30007 for Inkling")
     p.add_argument("--host", default=None, help="default: 127.0.0.1")
     p.add_argument("--context-length", type=int, default=None, help="largest prompt plus output per request (default 262144)")
@@ -252,7 +258,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mode", choices=["prefill", "decode", "both"], default="both")
     p.add_argument("--top", type=int, default=30)
     for name, module in (("tp-comm", "profiling.tp_comm"), ("tp-draft-head", "profiling.tp_draft_head")):
-        p = dsub.add_parser(name, help=f"two Sparks: {module} on both ranks")
+        p = dsub.add_parser(name, help=f"tensor-parallel Sparks: {module} on all ranks")
+        p.add_argument("--tp", type=int, choices=(2, 4), default=2, help="number of Sparks (2 or 4)")
         p.add_argument("args", nargs=argparse.REMAINDER)
         p.set_defaults(module=module)
 
@@ -345,5 +352,5 @@ def dev(args, parser) -> int:
         from hibana.launch import tp
         from hibana.launch.settings import resolve
 
-        return tp.diagnostic(args.module, args.args, resolve("27b"))
+        return tp.diagnostic(args.module, args.args, resolve("27b"), tp=args.tp)
     return 2

@@ -86,7 +86,7 @@ def serve(args) -> int:
             d.mkdir(parents=True, exist_ok=True)
     if args.tp > 1:
         from hibana.launch import tp
-        return tp.serve(s, w3)
+        return tp.serve(s, w3, tp=args.tp)
     install_env({**s.engine_env(w3), **engine_runtime_env()})
     guard.start_thread(floor=guard.guard_kib(s.values))
     sys.stdout.reconfigure(line_buffering=True)  # output sent to a file shows each line as it is written, as a terminal does

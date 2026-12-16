@@ -134,6 +134,8 @@ class Target:
     # "qwen_vision" (the Qwen3.8 tower, model/qwen_vision.py) or "qwen4" (the same tower in its reference's BF16
     # arithmetic, model/qwen4/vision.py).
     vision_tower: str = "qwen_vision"
+    # Ranks sharing each KV head when tensor-parallel size exceeds num_kv_heads (e.g. Flash-Next 2 KV heads at TP=4).
+    kv_head_repeat: int = 1
 
     def __post_init__(self):
         if len(self.layer_types) != self.num_layers or any(t not in ("full_attention", "linear_attention", "moe") for t in self.layer_types):
@@ -142,12 +144,20 @@ class Target:
     def shard(self, size: int) -> Target:
         """One tensor-parallel rank's share of `size`: attention and linear-attention heads and the MLP widths
         (dense, routed experts', shared expert's) are per rank (what its pools, kernels and graphs size from); the
-        hidden size, the vocabulary, the expert count and the indexer stay whole."""
+        hidden size, the vocabulary, the expert count and the indexer stay whole. When `size` exceeds `num_kv_heads`,
+        each KV head is replicated across `size // num_kv_heads` ranks so every rank keeps one KV head for its queries."""
         if size == 1:
             return self
-        split = ("num_attention_heads", "num_kv_heads", "linear_num_key_heads", "linear_num_value_heads",
+        split = ("num_attention_heads", "linear_num_key_heads", "linear_num_value_heads",
                  "intermediate_size", "moe_intermediate_size", "shared_expert_intermediate_size")
-        return replace(self, **{name: div_even(getattr(self, name), size) for name in split if getattr(self, name)})
+        updates = {name: div_even(getattr(self, name), size) for name in split if getattr(self, name)}
+        if self.num_kv_heads >= size:
+            updates["num_kv_heads"] = div_even(self.num_kv_heads, size)
+            updates["kv_head_repeat"] = 1
+        else:
+            updates["kv_head_repeat"] = div_even(size, self.num_kv_heads)
+            updates["num_kv_heads"] = 1
+        return replace(self, **updates)
 
     # ---- derived geometry ----
     @property

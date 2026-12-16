@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from hibana.distributed import broadcast_pyobj, expect_peer_exit, get_tp_info
+from hibana.distributed import broadcast_step, expect_peer_exit, get_tp_info
 from hibana.engine.config import current
 from hibana.engine.grammar import Grammars
 from hibana.engine.request import Request
@@ -175,14 +175,14 @@ class EngineLoop:
 
     def _recv_commands_rank1(self) -> None:
         """Apply what the primary applied since the last call."""
-        for cmd in broadcast_pyobj(None):
+        for cmd in broadcast_step(None):
             if cmd[0] == "submit" and cmd[2].constraint is not None:
                 cmd[2].constraint = self.grammars.recompile(cmd[2].constraint)
             self._apply(cmd)
 
     def _broadcast_applied(self) -> None:
         if self.tp.size > 1:
-            broadcast_pyobj(self._applied)
+            broadcast_step(self._applied)
         self._applied = []
 
     def _handle(self, cmd) -> None:

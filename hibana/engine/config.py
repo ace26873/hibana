@@ -82,6 +82,14 @@ def _str(env: Mapping[str, str], name: str, default: str | None = None) -> str |
 
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")  # a request's or the server's effort; none: thinking off
 
+def rehome(path: str, src_home: str, dst_home: str) -> str:
+    """`path` under `src_home` moved under `dst_home`; any other path as it is."""
+    src, dst = src_home.rstrip("/"), dst_home.rstrip("/")
+    if src and (path == src or path.startswith(src + "/")):
+        return dst + path[len(src):]
+    return path
+
+
 @dataclass(frozen=True)
 class EngineConfig:
     # --- target and files
@@ -96,7 +104,7 @@ class EngineConfig:
     max_queued: int = 0                       # HIBANA_MAX_QUEUED: requests queued before HTTP 429, at least the profile's (0: the profile's)
     reasoning_effort: str = ""                # HIBANA_REASONING_EFFORT: none (thinking off) | minimal | low | medium | high | xhigh | max for chat and Messages requests that set neither thinking nor an effort ("": on, the template's default)
     cuda_arch: str = "12.1a"                  # HIBANA_CUDA_ARCH for the JIT-built CUDA kernels
-    tp_allreduce: str = "rdma"                # HIBANA_TP_ALLREDUCE: rdma (the one-shot for decode-sized all-reduces between two ranks) or nccl (every one on NCCL, as vLLM)
+    tp_allreduce: str = "rdma"                # HIBANA_TP_ALLREDUCE: rdma (the one-shot/ring RDMA collective for tensor-parallel ranks) or nccl (every one on NCCL, as vLLM)
     # --- weights and numerics
     w3_decode: bool = False                   # HIBANA_W3_DECODE: 3-bit decode copies for calls of <= 128 rows (the 27B's layers and FP8 draft; Flash-Next's trunk <= 64; Inkling's experts at every call)
     w3_checkpoint: str | None = None          # HIBANA_W3_CHECKPOINT: the target's calibrated copies (required on Flash-Next; the 27B rounds to nearest without)
@@ -139,8 +147,8 @@ class EngineConfig:
     accept_soft: float = 0.0                  # HIBANA_ACCEPT_SOFT: accept_soft s for sampled requests that do not set it (0: exact)
     accept_soft_gate: str = "off"             # HIBANA_ACCEPT_SOFT_GATE: K:M gate on sampled accept_soft
     qsa_sparse_graphs: bool = True            # HIBANA_QSA_SPARSE_GRAPHS=0: rows past the indexer budget run eagerly
-    qsa_prefill_backend: str = "original"    # HIBANA_QSA_PREFILL_BACKEND: original, auto, optimized (SM121 TP1/TP2, <=32K)
-    ple_resident: str = "auto"                 # HIBANA_PLE_RESIDENT: Flash-Next's PLE table in device memory (each tensor-parallel rank its share of the heads); auto: on two Sparks, 1: on one Spark too (Qwen4), 0: off
+    qsa_prefill_backend: str = "original"    # HIBANA_QSA_PREFILL_BACKEND: original, auto, optimized (SM121 TP1/TP2/TP4, <=32K)
+    ple_resident: str = "auto"                 # HIBANA_PLE_RESIDENT: Flash-Next's PLE table in device memory (each tensor-parallel rank its share of the heads); auto: on tensor-parallel Sparks, 1: on one Spark too (Qwen4), 0: off
     # --- the SSD tier (cache/ssd.py) under the GPU prefix cache
     ssd: bool = False                         # HIBANA_SSD
     ssd_gib: float = 200.0                    # HIBANA_SSD_GIB: its capacity
@@ -273,6 +281,12 @@ class EngineConfig:
 
     def replace(self, **changes) -> EngineConfig:
         return dataclasses.replace(self, **changes)
+
+    def remap_home(self, src_home: str, dst_home: str) -> EngineConfig:
+        """Paths inside the primary rank's home directory moved onto this rank's (peers may run as other users)."""
+        fields = ("hf_cache", "flashnext_cache", "results", "w3_checkpoint", "draft_dir", "ssd_dir", "traces")
+        changes = {f: rehome(getattr(self, f), src_home, dst_home) for f in fields if isinstance(getattr(self, f), str)}
+        return self.replace(**{f: v for f, v in changes.items() if v != getattr(self, f)}) if src_home != dst_home else self
 
     def describe(self) -> dict:
         """Every field, for `/get_server_info` and run records."""
