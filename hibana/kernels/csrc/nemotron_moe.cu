@@ -39,10 +39,14 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 
+#include "nvfp4.cuh"
+
 #include <climits>
 #include <cstdint>
 
 namespace {
+
+using namespace nvfp4;
 
 constexpr int kE = 512, kL = 1024, kI = 2688, kH = 4096, kS = 5376;  // experts, latent, expert inter, hidden, shared inter
 constexpr int kRouter = kE + kL;  // router|fc1 rows
@@ -63,31 +67,6 @@ __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
   return d;
 }
 
-__device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
-
-__device__ __forceinline__ float rcp_approx(float x) {
-  float y;
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-  return y;
-}
-
-// two FP32 -> E2M1 codes in one byte (lo in the low nibble), round to nearest even, saturating
-__device__ __forceinline__ uint32_t e2m1x2(float lo, float hi) {
-  uint32_t r;
-  asm("{ .reg .b8 e; cvt.rn.satfinite.e2m1x2.f32 e, %2, %1; cvt.u32.u8 %0, e; }" : "=r"(r) : "f"(lo), "f"(hi));
-  return r;
-}
-
-__device__ __forceinline__ void mma_fp4(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
-                                        uint32_t b1, uint32_t sfa, uint32_t sfb) {
-  const uint16_t z = 0;
-  asm volatile(
-      "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"(z), "h"(z), "r"(sfb), "h"(z), "h"(z));
-}
-
 __device__ __forceinline__ void mma_bf16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                          uint32_t b1) {
   asm volatile(
@@ -105,23 +84,6 @@ __device__ __forceinline__ void grid_launch() { asm volatile("griddepcontrol.lau
 // k 16 G .. 16 G + 15 of the step), half h (k 8 h ..): word 8 (G / 4) + 4 h + G % 4; its scale at byte 2 (G % 4) + G / 4.
 __device__ __forceinline__ int code_word(int G, int h) { return 8 * (G >> 2) + 4 * h + (G & 3); }
 __device__ __forceinline__ int scale_byte(int G) { return 2 * (G & 3) + (G >> 2); }
-
-// NVFP4 of 16 values with global scale gs (`kernels/nvfp4_quant.py`'s arithmetic): two code words and the E4M3 scale.
-__device__ __forceinline__ uint8_t quant16(const float (&v)[16], float gs, uint32_t& lo, uint32_t& hi) {
-  float amax = 0.f;
-#pragma unroll
-  for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(v[i]));
-  const __nv_fp8_storage_t sf = __nv_cvt_float_to_fp8(gs * (amax * rcp_approx(6.f)), __NV_SATFINITE, __NV_E4M3);
-  const float sff = __half2float(__half(__nv_cvt_fp8_to_halfraw(sf, __NV_E4M3)));
-  const float inv = amax != 0.f ? rcp_approx(sff * rcp_approx(gs)) : 0.f;
-  lo = hi = 0;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    lo |= e2m1x2(v[2 * i] * inv, v[2 * i + 1] * inv) << (8 * i);
-    hi |= e2m1x2(v[8 + 2 * i] * inv, v[8 + 2 * i + 1] * inv) << (8 * i);
-  }
-  return sf;
-}
 
 // Group j (k 16 j .. 16 j + 15) of an activation row (codes q, scales s), quantized from 16 values.
 __device__ __forceinline__ void store_group(uint8_t* q, uint8_t* s, int j, const float (&v)[16], float gs) {
@@ -147,12 +109,6 @@ __device__ __forceinline__ void quant_group_bf16(const __nv_bfloat16* src, int j
     v[8 + i] = __bfloat162float(b1[i]);
   }
   store_group(q, s, j, v, gs);
-}
-
-// Byte offset of row r's scales in the 128x4 interleave (groups padded to KG, a multiple of 4); group kg adds
-// (kg / 4) * 512 + kg % 4.
-__device__ __forceinline__ size_t swz_row(int r, int KG) {
-  return static_cast<size_t>(r >> 7) * (128 * KG) + (r & 31) * 16 + ((r >> 5) & 3) * 4;
 }
 
 // Lanes t, t ^ 1 trade two words: afterwards word j of a lane is half (t % 2) of physical group 4 (t / 2) + j.

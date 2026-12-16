@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch
 
 from hibana.kernels.fla.layernorm_gated import rms_norm_gated
-from hibana.model.flashnext.linear import TrunkLinear
+from hibana.model.flashnext.linear import TrunkLinear, small_rows
 from hibana.model.gdn import GatedDeltaNet
 from hibana.weights.sharding import ROW_PARALLEL, ColumnParallel
 
@@ -68,6 +68,14 @@ class FlashNextGdn(GatedDeltaNet):
             z = self.in_z(x)
         b, a = self._project_ba(x)
         return mixed_qkv, z, b, a
+
+    def _project_ba(self, x):
+        flat = x.reshape(-1, x.shape[-1])
+        if self.in_qkv.w8a16:  # Flash-Next's FP8 trunk: a few rows on its BF16-activation GEMV
+            ba = small_rows(flat, self.in_ba)
+            if ba is not None:
+                return ba.reshape(*x.shape[:-1], -1).split([self.num_v_heads, self.num_v_heads], dim=-1)
+        return super()._project_ba(x)
 
     def _window_norm(self, z):
         """The window kernel's epilogue: the gated RMS norm with this model's gate, then the input quantization of the out

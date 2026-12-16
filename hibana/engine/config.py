@@ -140,7 +140,7 @@ class EngineConfig:
     accept_soft_gate: str = "off"             # HIBANA_ACCEPT_SOFT_GATE: K:M gate on sampled accept_soft
     qsa_sparse_graphs: bool = True            # HIBANA_QSA_SPARSE_GRAPHS=0: rows past the indexer budget run eagerly
     qsa_prefill_backend: str = "original"    # HIBANA_QSA_PREFILL_BACKEND: original, auto, optimized (SM121 TP1/TP2/TP4, <=32K)
-    ple_resident: str = "auto"                 # HIBANA_PLE_RESIDENT: Flash-Next's PLE table in device memory, each tensor-parallel rank its share of the heads; auto: on tensor-parallel Sparks, 0: off
+    ple_resident: str = "auto"                 # HIBANA_PLE_RESIDENT: Flash-Next's PLE table in device memory (each tensor-parallel rank its share of the heads); auto: on tensor-parallel Sparks, 1: on one Spark too (Qwen4), 0: off
     # --- the SSD tier (cache/ssd.py) under the GPU prefix cache
     ssd: bool = False                         # HIBANA_SSD
     ssd_gib: float = 200.0                    # HIBANA_SSD_GIB: its capacity
