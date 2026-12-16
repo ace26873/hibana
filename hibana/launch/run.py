@@ -59,6 +59,8 @@ def serve(args) -> int:
         s = settings_for(args, traces=args.traces, tp=args.tp)
     except ValueError as exc:
         sys.exit(f"hibana serve: {exc}")
+    if args.dp < 1 or (args.dp > 1 and (args.tp > 1 or args.detach)):
+        sys.exit("hibana serve: --dp N takes N >= 1, on one Spark's copies (not with --tp or --detach)")
     if args.detach:
         argv = [a for a in sys.argv[1:] if a not in ("--detach", "-d")]
         try:
@@ -87,6 +89,12 @@ def serve(args) -> int:
     if args.tp > 1:
         from hibana.launch import tp
         return tp.serve(s, w3, tp=args.tp)
+    if args.dp > 1:
+        from hibana.launch import dp
+        try:
+            return dp.serve(s, w3, args, args.dp)
+        except RuntimeError as exc:
+            sys.exit(f"hibana serve: {exc}")
     install_env({**s.engine_env(w3), **engine_runtime_env()})
     guard.start_thread(floor=guard.guard_kib(s.values))
     sys.stdout.reconfigure(line_buffering=True)  # output sent to a file shows each line as it is written, as a terminal does
