@@ -147,10 +147,10 @@ def run_engine(args, parser) -> int:
     if args.tp > 1:
         family = targets.get(target).family
         if family not in ("qwen38", "flashnext"):
-            parser.error("tensor parallel serves the 27B and Flash-Next")
+            parser.error("tensor parallel serves the 27B, Flash-Next and Qwen4 (Nemotron, Bolt and Inkling serve on one Spark)")
         if family == "qwen38" and args.spec and args.proposer == "mtp":
             parser.error("the 27B serves tensor-parallel with DFlash2, not MTP")
-        if family == "flashnext" and args.spec and args.proposer == "dflash2":
+        if target == "flashnext" and args.spec and args.proposer == "dflash2":
             parser.error("Flash-Next serves DFlash2 on one Spark: serve MTP tensor-parallel")
     # One configuration for the process: the environment with the command line applied.
     engine_config.install(cfg.replace(spec=str(args.spec), proposer=args.proposer, traces=traces, traces_max_mib=max_mib, draft_dir=draft_dir,

@@ -272,6 +272,11 @@ class VocabParallelHead:
             out_ids = cand.gather(-1, order)
         return out_ids.view(*x.shape[:-1], r), out_v.view(*x.shape[:-1], r)
 
+    def topk(self, x: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """`ShortlistHead.topk` across the ranks (a block drafter's selector): (BF16 values, global ids), each [..., k]."""
+        ids, values = self.candidates(x, k)
+        return values.to(torch.bfloat16), ids
+
     def argmax_confidence(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The argmax and the softmax top-1 probability and margin over the whole vocabulary: each rank's
         log-sum-exp and best two, combined."""

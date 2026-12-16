@@ -498,5 +498,6 @@ def test_qwen4_serves_flashnext_profiles_with_its_nvfp4_experts(env):
     assert (t.get("HIBANA_MAX_BATCH"), t.get("HIBANA_SPEC_DEPTHS")) == ("128", "16:2,32:2,64:2,128:2")
     with pytest.raises(ValueError, match="PLE_RESIDENT"):  # Flash-Next's whole table does not fit on one Spark
         resolve({**env, "HIBANA_PLE_RESIDENT": "1"}, "flashnext")
-    with pytest.raises(ValueError, match="two Sparks|tensor parallel"):  # one Spark only
-        resolve(env, "qwen4", tp=2)
+    for size in (2, 4):  # tensor parallel keeps the model's own FP4 K/V and its DFlash2 drafter
+        t = resolve(env, "qwen4", tp=size)
+        assert t.proposer == "dflash2" and t.get("HIBANA_KV_FORMAT") == "nvfp4"

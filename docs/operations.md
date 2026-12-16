@@ -223,7 +223,7 @@ the config file wins. `/get_server_info` reports the profile under `config`.
 | Sampled MTP drafts (`HIBANA_MTP_SAMPLE`, [below](#sampled-mtp-drafts)) | off | on where MTP drafts | as fast |
 | Calibrated 3-bit decode copies (`HIBANA_W3_DECODE`; on Flash-Next and Nemotron also the routed experts; Bolt's trunk and vocabulary head; Inkling's routed experts, [3-bit checkpoint](inkling.md#3-bit-checkpoint)) | off | on | on |
 | Device-resident acceptance (`HIBANA_DEVICE_ACCEPT`) | off | Flash-Next and Nemotron | as fast |
-| NVFP4 KV cache (`HIBANA_KV_FORMAT`, [below](#nvfp4-kv)) | FP8 | one Spark: NVFP4 (the 27B and Flash-Next; Nemotron serves FP8 only); tensor-parallel FP8 | as fast |
+| NVFP4 KV cache (`HIBANA_KV_FORMAT`, [below](#nvfp4-kv)) | FP8 | one Spark: NVFP4 (the 27B and Flash-Next; Nemotron serves FP8 only); tensor-parallel FP8 (Qwen4 NVFP4 everywhere) | as fast |
 | Budgeted expert selection (`HIBANA_MOE_KEEP`, `HIBANA_MOE_BUDGET`) | off | Flash-Next: keep 4, budget 12:64; Nemotron: keep 12, budget 48:128; Bolt: keep 6, budget 20:64; Inkling: keep 4, budget 12:48 | as fast |
 | Optimized QSA prefill kernels (`HIBANA_QSA_PREFILL_BACKEND`) | off (original) | Flash-Next: auto (where eligible: SM121, TP=1/2/4, through 32K) | as fast |
 | Requests decoded together (`HIBANA_MAX_BATCH`) | 4; Inkling 32 | Qwen4 8; Inkling 32; else 4 | 27B 16; Inkling 64; Flash-Next 128 (64 with NVFP4 experts) |

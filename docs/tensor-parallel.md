@@ -1,10 +1,11 @@
-# Tensor parallel: the 27B and Flash-Next on 2 or 4 Sparks
+# Tensor parallel: the 27B, Flash-Next and Qwen4 on 2 or 4 Sparks
 
 ```bash
 uv run hibana serve 27b --tp 2         # rank 0 here (http://127.0.0.1:30001), rank 1 on the peer; --exact, --throughput
 uv run hibana serve flashnext --tp 2   # Flash-Next the same way (http://127.0.0.1:30004; MTP draft, its calibrated 3-bit trunk)
 uv run hibana serve flashnext --tp 4   # four Sparks (HIBANA_TP_PEERS="host1,host2,host3", or user@host per peer)
 uv run hibana serve 27b --tp 4         # 27B on four Sparks the same way
+uv run hibana serve qwen4 --tp 4       # Qwen4 the same way (its DFlash2 drafter in exact and fast, MTP in throughput)
 uv run hibana status                   # chat, launch and verify work as on one Spark; --detach and stop too
 uv run hibana dev tp-comm --tp 4       # the RDMA all-reduce/all-gather against NCCL across 2 or 4 Sparks (--tp 2 default)
 uv run hibana dev tp-draft-head --tp 4 # the vocabulary-parallel draft head against the whole-vocabulary one
@@ -136,9 +137,21 @@ the ranks exchange their best eight, and the rank holding each candidate's FP8 r
 whole-vocabulary shortlist head's (`hibana dev tp-draft-head --tp 4` checks that the picks are identical; 3.0-3.6x
 faster than a single Spark's whole head).
 
+## Qwen4
+
+Qwen4 runs Flash-Next's model code at a smaller size, so the same split applies: 8 or 4 of 16 query heads (its 2 KV
+heads 1 per rank at TP=2, replicated across rank pairs at TP=4), GDN by head, and its NVFP4 experts' 512 columns split
+(256 or 128 per rank) through FlashInfer's fused MoE, as its own small-call kernel is built for whole experts. Its K/V
+stay NVFP4 tensor-parallel, as on one Spark (the model rounds them through FP4 itself). DFlash2's selector reads the
+low-bit copy of the vocabulary through `VocabParallelHead.topk`: each rank shortlists from its slice and the FP8 rows
+rescore the shortlist, so every rank drafts the same global token ids, as it must for the ranks to verify one block.
+
+Four Sparks against one (`fast`, greedy, 512 tokens; 4-task quick suite, 80 items each, paired): 203 against 133
+tok/s for one request, 361 against 196 for four; 91.6% against 89.7% (p 0.26).
+
 ## Limits
 
-- The 27B with DFlash2, not MTP; Flash-Next with MTP (its DFlash2 serves on one Spark). A reduced
+- The 27B with DFlash2, not MTP; Flash-Next with MTP (its DFlash2 serves on one Spark); Qwen4 with either. A reduced
   draft vocabulary (`HIBANA_DRAFT_VOCAB`) is not served tensor-parallel.
 - A `--draft DIR` checkpoint is copied to the peer at the same path before the pair starts.
 - Pool sizes, admission's memory floor and every scheduler step are collectives across the ranks: call the executor

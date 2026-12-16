@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B
 
 `hibana serve qwen4` serves `Qwen/Qwen4-35B-A3B` (text, and images with `HIBANA_VISION=1`), as RadixArk's NVFP4 export
-(`RadixArk/Qwen4-35B-A3B-NVFP4`), on one Spark, on port 30008. `qwen4-35b` and `35b` are aliases. The checkpoint is
+(`RadixArk/Qwen4-35B-A3B-NVFP4`), on one Spark or tensor-parallel on two or four ([tensor parallel](tensor-parallel.md#qwen4)), on port 30008. `qwen4-35b` and `35b` are aliases. The checkpoint is
 pinned in `hibana/model/qwen4/config.py` and downloaded by the normal launcher (47 GB).
 
 ```bash
@@ -174,5 +174,4 @@ published trunk is trained.
 
 ## Limits
 
-- One Spark: tensor parallel serves the 27B and Flash-Next.
 - No calibrated 3-bit copies published yet: `fast` reads the FP8 trunk and NVFP4 experts unless one is given (above).
