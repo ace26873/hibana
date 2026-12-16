@@ -39,6 +39,7 @@ class FlashNextGdn(GatedDeltaNet):
         self.dt_bias = v_heads(w.get(f"{prefix}.dt_bias")).to(device).contiguous()
         self.norm_weight = w.get(f"{prefix}.norm.weight").to(device).repeat(self.num_v_heads).contiguous()
         self.out = TrunkLinear.load(w, [f"{prefix}.out_proj.weight"], device, precision, ROW_PARALLEL)
+        self.in_qkvz_w3 = None
         self._scratch_conv = None
         self._scratch_ssm = None
 
@@ -57,8 +58,12 @@ class FlashNextGdn(GatedDeltaNet):
             from hibana.kernels import w3
             flat = x.reshape(-1, x.shape[-1]).contiguous()
             xq, xs = w3.quant_groups(flat)
-            mixed_qkv = w3.w3_linear(xq, self.in_qkv.w3, xs).reshape(*x.shape[:-1], self.in_qkv.out_features)
-            z = w3.w3_linear(xq, self.in_z.w3, xs).reshape(*x.shape[:-1], self.in_z.out_features)
+            if self.in_qkvz_w3 is not None:
+                qkvz = w3.w3_linear(xq, self.in_qkvz_w3, xs).reshape(*x.shape[:-1], self.conv_dim + self.value_dim)
+                mixed_qkv, z = qkvz.split([self.conv_dim, self.value_dim], dim=-1)
+            else:
+                mixed_qkv = w3.w3_linear(xq, self.in_qkv.w3, xs).reshape(*x.shape[:-1], self.in_qkv.out_features)
+                z = w3.w3_linear(xq, self.in_z.w3, xs).reshape(*x.shape[:-1], self.in_z.out_features)
             if self.in_qkv.adapter is not None:
                 mixed_qkv = mixed_qkv + self.in_qkv.adapter(x)
             if self.in_z.adapter is not None:

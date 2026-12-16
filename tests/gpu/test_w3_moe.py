@@ -235,3 +235,29 @@ def test_sum_of_bf16_pairs(m):
     assert float((got - expected).norm() / expected.norm()) < 2e-3
     fp32 = w3_moe.w3_moe(experts, x, ids, weights).float()
     assert float((got - fp32).norm() / fp32.norm()) < 4e-3
+
+
+@pytest.mark.parametrize("na,nb,k", [(2560, 1536, 2560), (2560, 1536, 5120)])
+def test_w3_cat_rows_matches_separate_bitwise(na, nb, k):
+    """`w3.cat_rows` fuses two W3 matrices with zero-copy slice views and bitwise-identical outputs at equal splits."""
+    from hibana.kernels import w3
+    torch.manual_seed(77)
+    wa = w3.pack(torch.randn(na, k, device="cuda"))
+    wb = w3.pack(torch.randn(nb, k, device="cuda"))
+    fused, va, vb = w3.cat_rows(wa, wb)
+    assert va.planes.data_ptr() == fused.planes.data_ptr()
+    assert vb.planes.data_ptr() == fused.planes.data_ptr() + va.planes.numel() * 4
+    for m in (1, 16, 32, 64):
+        xq, xs = w3.quant_groups(torch.randn(m, k, device="cuda", dtype=torch.bfloat16))
+        qa, qb = w3.w3_linear(xq, va, xs, splits=4), w3.w3_linear(xq, vb, xs, splits=4)
+        fa, fb = w3.w3_linear(xq, fused, xs, splits=4).split([na, nb], dim=-1)
+        assert torch.equal(fa.contiguous().view(torch.int16), qa.view(torch.int16))
+        assert torch.equal(fb.contiguous().view(torch.int16), qb.view(torch.int16))
+    if (na, nb, k) == (2560, 1536, 2560):
+        # Default splits match the separate projections across all narrow row buckets (1..64)
+        for m in (1, 16, 32, 64):
+            xq, xs = w3.quant_groups(torch.randn(m, k, device="cuda", dtype=torch.bfloat16))
+            qa, qb = w3.w3_linear(xq, va, xs), w3.w3_linear(xq, vb, xs)
+            fa, fb = w3.w3_linear(xq, fused, xs).split([na, nb], dim=-1)
+            assert torch.equal(fa.contiguous().view(torch.int16), qa.view(torch.int16))
+            assert torch.equal(fb.contiguous().view(torch.int16), qb.view(torch.int16))

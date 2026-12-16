@@ -43,6 +43,8 @@ _GROUP4_MAX = 0      # the transport's largest message; longer ones go through i
 # Above 4 MiB NCCL's ring keeps up on two Sparks (a tie at 8 MiB, ahead at a 20 MiB prefill chunk); below, the one-shot
 # is 2.5-5x faster (profiling/tp_comm.py): decode and verification at up to 25 x 16 rows, prefill chunks of up to 409 tokens.
 ONE_SHOT_MAX_BYTES = 4 << 20
+# 4-Spark transport carries up to 8 MiB in one pass (covers 64-row verify logits gather without chunking).
+GROUP4_MAX_BYTES = 8 << 20
 
 
 def set_tp_info(rank: int, size: int) -> None:
@@ -68,7 +70,7 @@ def init_distributed(rank: int, size: int, address: str, allreduce: str = "rdma"
         dist.all_gather_object(infos, _ONE_SHOT.info())
         _ONE_SHOT.connect(infos[1 - rank])
     elif size == 4 and allreduce == "rdma":
-        _GROUP4 = rdma_oneshot.create_group4(rank, size, ONE_SHOT_MAX_BYTES)
+        _GROUP4 = rdma_oneshot.create_group4(rank, size, GROUP4_MAX_BYTES)
         _GROUP4_ALL, _GROUP4_MAX = _GROUP4.mode() == 1, _GROUP4.max_bytes()
     if size > 1:
         _watch_peers(rank, size, address)
@@ -132,7 +134,7 @@ def div_even(n: int, size: int) -> int:
 
 
 def _group4_carries(nbytes: int) -> bool:
-    return _GROUP4 is not None and (_GROUP4_ALL or nbytes <= ONE_SHOT_MAX_BYTES)
+    return _GROUP4 is not None and (_GROUP4_ALL or nbytes <= _GROUP4_MAX)
 
 
 def uses_rdma_allreduce(nbytes: int) -> bool:
@@ -167,21 +169,31 @@ def all_gather(x: torch.Tensor) -> torch.Tensor:
     if x.numel() == 0:
         return x.new_empty((*x.shape[:-1], _TP_INFO.size * x.shape[-1]))
     x_c = x.contiguous()
-    out = x_c.new_empty((_TP_INFO.size, *x_c.shape))
     nbytes = x_c.numel() * x_c.element_size()
     if x_c.is_cuda and _group4_carries(nbytes):
+        out = x_c.new_empty((*x_c.shape[:-1], _TP_INFO.size * x_c.shape[-1]))
+        row_bytes = x_c.shape[-1] * x_c.element_size()
         if nbytes <= _GROUP4_MAX:
-            _GROUP4.all_gather(out, x_c)
+            _GROUP4.all_gather(out, x_c, row_bytes)
+        elif row_bytes <= _GROUP4_MAX:
+            rows = x_c.view(-1, x_c.shape[-1])
+            out_rows = out.view(-1, _TP_INFO.size * x_c.shape[-1])
+            step = _GROUP4_MAX // row_bytes
+            for start in range(0, rows.shape[0], step):
+                _GROUP4.all_gather(out_rows[start:start + step], rows[start:start + step], row_bytes)
         else:
-            flat, out_flat = x_c.view(-1), out.view(_TP_INFO.size, -1)
+            staged = x_c.new_empty((_TP_INFO.size, *x_c.shape))
+            flat, out_flat = x_c.view(-1), staged.view(_TP_INFO.size, -1)
             step = _GROUP4_MAX // x_c.element_size()
             for start in range(0, flat.numel(), step):
                 part = flat[start:start + step]
                 gathered = part.new_empty((_TP_INFO.size, part.numel()))
                 _GROUP4.all_gather(gathered, part)
                 out_flat[:, start:start + part.numel()].copy_(gathered)
-    else:
-        dist.all_gather_single(out, x_c)
+            out.copy_(staged.movedim(0, -2).reshape_as(out))
+        return out
+    out = x_c.new_empty((_TP_INFO.size, *x_c.shape))
+    dist.all_gather_single(out, x_c)
     return out.movedim(0, -2).reshape(*x.shape[:-1], _TP_INFO.size * x.shape[-1])
 
 

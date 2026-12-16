@@ -248,6 +248,8 @@ class FlashNext:
         loads = [(name, linears[name], linears[name].shard) for name in names if name not in skipped]
         for (_, lin, _), w3 in zip(loads, calibrated.load_many(loads)):
             lin.w3 = w3
+        from hibana.kernels import w3
+        w3.fuse_gdn_qkvz(self)
         if log:
             log(f"  w3: {len(names) - len(skipped)} calibrated trunk matrices from {calibrated.directory}"
                 + (f"; {len(skipped)} tensor-parallel parts stay FP8 (shape not a multiple of 128)" if skipped else ""))

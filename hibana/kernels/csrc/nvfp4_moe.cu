@@ -103,8 +103,10 @@ constexpr int kMaxRows = 40;
 
 // A layer's routed experts: E experts, H the width up reads and down writes, I the intermediate, TOPK the most experts
 // a row names. Both shapes are gated: w13 holds [up; gate], and h = SiLU(gate) * up.
-// Qwen4-35B-A3B.
+// Qwen4-35B-A3B (whole, TP=2, TP=4).
 struct Qwen4Shape { static constexpr int E = 256, H = 2048, I = 512, TOPK = 8; };
+struct Qwen4Tp2Shape { static constexpr int E = 256, H = 2048, I = 256, TOPK = 8; };
+struct Qwen4Tp4Shape { static constexpr int E = 256, H = 2048, I = 128, TOPK = 8; };
 // Qwen3.8-Flash-Next: the same expert structure at E 512, H 2560, I 640, top 10.
 struct FlashNextShape { static constexpr int E = 512, H = 2560, I = 640, TOPK = 10; };
 
@@ -558,18 +560,23 @@ torch::Tensor run(const torch::Tensor& x, const torch::Tensor& ids, const torch:
 }  // namespace
 
 // x bf16 [M, H], ids int32 [M, k] -> y bf16 [M * k, H]: row r * k + j is pair (r, j)'s expert output, unwritten where
-// ids[r, j] is outside [0, E). The shape follows from H and E (g1's length). `max_experts`: blockIdx.y's extent.
+// ids[r, j] is outside [0, E). The shape follows from H, E (g1's length) and I (w2's last dim * 2). `max_experts`:
+// blockIdx.y's extent.
 torch::Tensor moe(torch::Tensor x, torch::Tensor ids, torch::Tensor w13, torch::Tensor s13, torch::Tensor w2,
                   torch::Tensor s2, torch::Tensor g1, torch::Tensor g2, torch::Tensor a13, torch::Tensor a2,
                   int64_t max_experts) {
   TORCH_CHECK(x.dim() == 2, "nvfp4_moe: x is [M, H]");
+  TORCH_CHECK(w2.dim() == 3, "nvfp4_moe: w2 is [E, H, I/2]");
   const c10::cuda::CUDAGuard guard(x.device());
-  const int64_t hidden = x.size(1), experts = g1.numel();
-  if (hidden == Qwen4Shape::H && experts == Qwen4Shape::E)
-    return run<Qwen4Shape>(x, ids, w13, s13, w2, s2, g1, g2, a13, a2, max_experts);
-  if (hidden == FlashNextShape::H && experts == FlashNextShape::E)
+  const int64_t hidden = x.size(1), experts = g1.numel(), inter = w2.size(2) * 2;
+  if (hidden == Qwen4Shape::H && experts == Qwen4Shape::E) {
+    if (inter == Qwen4Shape::I) return run<Qwen4Shape>(x, ids, w13, s13, w2, s2, g1, g2, a13, a2, max_experts);
+    if (inter == Qwen4Tp2Shape::I) return run<Qwen4Tp2Shape>(x, ids, w13, s13, w2, s2, g1, g2, a13, a2, max_experts);
+    if (inter == Qwen4Tp4Shape::I) return run<Qwen4Tp4Shape>(x, ids, w13, s13, w2, s2, g1, g2, a13, a2, max_experts);
+  }
+  if (hidden == FlashNextShape::H && experts == FlashNextShape::E && inter == FlashNextShape::I)
     return run<FlashNextShape>(x, ids, w13, s13, w2, s2, g1, g2, a13, a2, max_experts);
-  TORCH_CHECK(false, "nvfp4_moe: no expert shape with hidden ", hidden, " and ", experts, " experts");
+  TORCH_CHECK(false, "nvfp4_moe: no expert shape with hidden ", hidden, ", ", experts, " experts and inter ", inter);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
