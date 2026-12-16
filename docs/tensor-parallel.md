@@ -165,6 +165,11 @@ Nemotron Super's blocks split as follows (`model/nemotron/`):
   all-reduce per block.
 - The MTP head whole on every rank (every expert), drafting through the vocabulary-parallel head.
 
+A rank holds 16.6 GiB of weights at TP=4 (10.7 GiB of experts) and decode reads 2.13 GB a token, against 5.94 on one
+Spark. The 3-bit copy of a rank's Mamba `in_proj` (4640 rows at TP=4) is padded to whole 128-row blocks
+(`w3.pad_rows`). Four Sparks against one (`fast`, greedy, 512 tokens; 4-task quick suite, 80 items each, paired): 205
+against 101 tok/s for one request, 324 against 167 for four; 90.9% against 88.8% (p 0.21).
+
 `exact` serves on one Spark: its NVFP4 experts (the small-call kernel and b12x) are not split.
 
 ## Limits
