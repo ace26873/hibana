@@ -617,7 +617,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     kv_format = values.get("HIBANA_KV_FORMAT", "fp8")
     _check(kv_format in ("fp8", "nvfp4", "sim-fp4", "sim-k8v4", "sim-bf16"),
            "HIBANA_KV_FORMAT must be fp8 or nvfp4 (sim-fp4, sim-k8v4, sim-bf16: the accuracy screen)")
-    _check(kv_format == "fp8" or tp == 1, "HIBANA_KV_FORMAT=nvfp4 is unmeasured on two Sparks: serve FP8 KV tensor-parallel")
+    _check(kv_format == "fp8" or tp == 1 or name == "qwen4", "HIBANA_KV_FORMAT=nvfp4 is unmeasured on two Sparks: serve FP8 KV tensor-parallel")
     _check(kv_format == "fp8" or not TARGET_SETTINGS[name].get("fp8_kv_only"), f"{name} serves an FP8 KV cache only (HIBANA_KV_FORMAT=fp8): NVFP4 KV is not supported for it yet")
     _check(values.get("HIBANA_DRAFT_VOCAB", "0").isdigit(), "HIBANA_DRAFT_VOCAB must be a row count (0 = the full lm_head)")
     _check(values.get("HIBANA_SSD", "0") in ("0", "1"), "HIBANA_SSD must be 0 or 1")
@@ -672,7 +672,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     max_context = int(values.get("HIBANA_MAX_CONTEXT") or DEFAULT_CONTEXT)
     _check(2 <= max_context <= DEFAULT_CONTEXT, f"HIBANA_MAX_CONTEXT must be in [2, {DEFAULT_CONTEXT}]")
     if tp > 1:
-        _check(name in ("qwen38", "flashnext"), "tensor parallel serves the 27B and Flash-Next (Nemotron serves on one Spark)")
+        _check(name in ("qwen38", "flashnext", "qwen4"), "tensor parallel serves the 27B, Flash-Next and Qwen4 (Nemotron, Bolt and Inkling serve on one Spark)")
         _check(not (name == "qwen38" and spec and proposer == "mtp"),
                "the 27B serves tensor-parallel with DFlash2, not MTP")
         _check(not (name == "flashnext" and spec and proposer == "dflash2"),
