@@ -123,5 +123,5 @@ class ChunkRowParallel(Shard):
 
     def cols(self, t: torch.Tensor, dim: int = -1) -> torch.Tensor:
         lo, hi = chunk_range(self.total, self.chunk)
-        per = t.shape[dim] / self.total
-        return t.narrow(dim, int(lo * per), int((hi - lo) * per))
+        n = t.shape[dim]
+        return t.narrow(dim, div_even(lo * n, self.total), div_even((hi - lo) * n, self.total))

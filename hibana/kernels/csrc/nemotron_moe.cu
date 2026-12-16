@@ -784,7 +784,6 @@ Params make_params(const torch::Tensor& x, const std::vector<torch::Tensor>& w, 
   const bool experts = w[2].numel() > 0;
   TORCH_CHECK(!experts || (w[2].numel() == static_cast<int64_t>(kE) * kI * kL / 2 && w[4].numel() == static_cast<int64_t>(kE) * kL * kI / 2), "expert weights");
   TORCH_CHECK(!experts || (w[3].nbytes() == static_cast<size_t>(kE) * kI * kL / 16 && w[5].nbytes() == static_cast<size_t>(kE) * kL * kI / 16), "expert scales");
-  TORCH_CHECK(w.size() > 9, "weights");
   const int S = shared_width(w);
   TORCH_CHECK(w[8].numel() == static_cast<int64_t>(kH) * S / 2, "shared weights");
   TORCH_CHECK(w[7].nbytes() == static_cast<size_t>(S) * kH / 16 && w[9].nbytes() == static_cast<size_t>(kH) * S / 16, "shared scales");
