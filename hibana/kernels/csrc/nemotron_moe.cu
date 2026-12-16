@@ -55,7 +55,9 @@ constexpr int kMaxTopk = 32;      // experts per row (a warp's lanes in the rout
 constexpr int kWarps = 4;         // up / down blocks: 4 warps of 16 rows
 constexpr int kBlockRows = kWarps * 16;
 constexpr int kSplitWarps = 8;    // router / out blocks: 16 rows, K split over 8 warps
-constexpr int kUpShared = kS / kBlockRows;  // up blocks of the shared expert, first in the grid
+// The shared expert's width on this rank: the whole 5376 on one Spark, else a tensor-parallel rank's whole 128-column
+// chunks of it (2688 each on two; 1408, 1408, 1280, 1280 on four). The kernels that read it take it as a template.
+#define SHARED_WIDTHS(X) X(5376) X(2688) X(1408) X(1280)
 constexpr int kRouteCounter = 32;  // counters: [0, 16) the down kernel's tiles, [32] the router's logit blocks
 constexpr int kPF = 4;             // steps in flight per warp
 // plan words: D, the expert of each distinct slot, the slot starts (D + 1)
@@ -241,7 +243,7 @@ struct Params {
   const float* wts;          // [M, topk]
   const __nv_bfloat16 *wr, *fc2;         // [kRouter, kH], [kH, kL]
   const uint8_t *w1, *s1, *w2, *s2;      // [E, kI, kL/2], swizzled [E, kI, kL/16]; [E, kL, kI/2], [E, kL, kI/16]
-  const uint8_t *wsu, *ssu, *wsd, *ssd;  // shared up [kS, kH/2] + scales, shared down [kH, kS/2] + scales
+  const uint8_t *wsu, *ssu, *wsd, *ssd;  // shared up [S, kH/2] + scales, shared down [kH, S/2] + scales (S: `shared`)
   const float *alpha1, *alpha2;          // [E] dequantization scales (fc2's carries routed_scaling_factor)
   const float *gs1, *gs2;                // [1] routed activation global scales (1 / input_scale)
   const float *alpha_su, *alpha_sd, *gs_su, *gs_sd;  // [1] shared expert's
@@ -252,12 +254,13 @@ struct Params {
   uint8_t *xq, *xs;    // latent [M, kL/2], [M, kL/16]
   uint8_t *xsq, *xss;  // x for the shared expert [M, kH/2], [M, kH/16]
   uint8_t *hq, *hs;    // routed intermediate [P, kI/2], [P, kI/16]
-  uint8_t *hsq, *hss;  // shared intermediate [M, kS/2], [M, kS/16]
+  uint8_t *hsq, *hss;  // shared intermediate [M, S/2], [M, S/16] (allocated for the widest)
   float* y;            // [P, kL]
   __nv_bfloat16* routed;  // [M, kL]
   __nv_bfloat16* out;     // [M, kH]
   int M, topk;      // rows; experts per row (the ids' width)
-  int up_shared;    // up blocks of the shared expert (kUpShared)
+  int up_shared;    // up blocks of the shared expert (its width / kBlockRows)
+  int shared;       // the shared expert's width (SHARED_WIDTHS)
   const float* bias;  // [E] routing: the choice's score correction
   const int* slots;   // routing: [M / steps] state slots (0: a padded request), or null
   int steps;
@@ -570,15 +573,16 @@ __device__ __forceinline__ void up_warp(const uint8_t* w, const uint8_t* sc, int
   __syncwarp();
 }
 
-// Blocks [0, up_shared): the shared expert's 5376 rows for all of the call's rows; then 42 blocks per distinct slot.
+// Blocks [0, up_shared): the shared expert's S rows for all of the call's rows; then 42 blocks per distinct slot.
+template <int S>
 __global__ void __launch_bounds__(kWarps * 32) up_kernel(const Params p) {
   __shared__ float hsm[kWarps][16][kMaxRows + 1];
   const int warp = threadIdx.x >> 5;
   if (blockIdx.x < p.up_shared) {
     const int R0 = blockIdx.x * kBlockRows + warp * 16;
     const float alpha = __ldg(p.alpha_su), gs = __ldg(p.gs_sd);
-    if (p.M <= 8) up_warp<1, kH, kS>(p.wsu, p.ssu, R0, p.xsq, p.xss, nullptr, 1, p.M, alpha, gs, p.hsq, p.hss, hsm[warp], true);
-    else up_warp<2, kH, kS>(p.wsu, p.ssu, R0, p.xsq, p.xss, nullptr, 1, p.M, alpha, gs, p.hsq, p.hss, hsm[warp], true);
+    if (p.M <= 8) up_warp<1, kH, S>(p.wsu, p.ssu, R0, p.xsq, p.xss, nullptr, 1, p.M, alpha, gs, p.hsq, p.hss, hsm[warp], true);
+    else up_warp<2, kH, S>(p.wsu, p.ssu, R0, p.xsq, p.xss, nullptr, 1, p.M, alpha, gs, p.hsq, p.hss, hsm[warp], true);
     return;
   }
   const int b = blockIdx.x - p.up_shared, d = b / (kI / kBlockRows);
@@ -676,13 +680,14 @@ __global__ void __launch_bounds__(kWarps * 32) down_kernel(const Params p) {
 
 // ---------------------------------------------------------------- out: fc2_latent (BF16) + shared down (NVFP4)
 
-// 16 output rows a block; the 32 BF16 steps of fc2 (K 1024) and the 42 NVFP4 steps of shared down (K 5376) split
-// over the 8 warps as one list of 74, summed in shared memory in warp order.
-template <int NT>
+// 16 output rows a block; the 32 BF16 steps of fc2 (K 1024) and the S / 128 NVFP4 steps of shared down (K S: 42 on one
+// Spark) split over the 8 warps as one list, summed in shared memory in warp order.
+template <int NT, int S>
 __device__ __forceinline__ void out_block(const Params& p, float (*red)[16][kMaxRows + 1]) {
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int R0 = blockIdx.x * 16;
-  constexpr int A = kL / 32, B = kS / 128, T = A + B;
+  static_assert(S % 128 == 0, "shared down steps of 128");
+  constexpr int A = kL / 32, B = S / 128, T = A + B;
   const int v0 = warp * T / kSplitWarps, v1 = (warp + 1) * T / kSplitWarps;
   float acc[NT][4];
 #pragma unroll
@@ -702,14 +707,14 @@ __device__ __forceinline__ void out_block(const Params& p, float (*red)[16][kMax
   }
   if (v1 > A) {
     Fp4Op<NT> op;
-    op.rg = p.wsd + static_cast<size_t>(R0 + g) * (kS / 2) + 16 * t;
-    op.rg8 = op.rg + 8 * (kS / 2);
-    op.sr = p.ssd + swz_row(R0 + g + 8 * (t & 1), kS / 16);
+    op.rg = p.wsd + static_cast<size_t>(R0 + g) * (S / 2) + 16 * t;
+    op.rg8 = op.rg + 8 * (S / 2);
+    op.sr = p.ssd + swz_row(R0 + g + 8 * (t & 1), S / 16);
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
       const int c = nt * 8 + g;
-      op.xq[nt] = c < p.M ? p.hsq + static_cast<size_t>(c) * (kS / 2) + 16 * t : nullptr;
-      op.xs[nt] = c < p.M ? p.hss + static_cast<size_t>(c) * (kS / 16) : nullptr;
+      op.xq[nt] = c < p.M ? p.hsq + static_cast<size_t>(c) * (S / 2) + 16 * t : nullptr;
+      op.xs[nt] = c < p.M ? p.hss + static_cast<size_t>(c) * (S / 16) : nullptr;
     }
     float acc4[NT][4];
     run<NT, Fp4Step<NT>>(acc4, op, max(v0, A) - A, v1 - A, true);
@@ -725,10 +730,11 @@ __device__ __forceinline__ void out_block(const Params& p, float (*red)[16][kMax
     for (int i = 0; i < 4; ++i) red[warp][g + 8 * (i >> 1)][nt * 8 + 2 * t + (i & 1)] = acc[nt][i];
 }
 
+template <int S>
 __global__ void __launch_bounds__(kSplitWarps * 32) out_kernel(const Params p) {
   __shared__ float red[kSplitWarps][16][kMaxRows + 1];
-  if (p.M <= 8) out_block<1>(p, red);
-  else out_block<2>(p, red);
+  if (p.M <= 8) out_block<1, S>(p, red);
+  else out_block<2, S>(p, red);
   __syncthreads();
   for (int i = threadIdx.x; i < 16 * p.M; i += kSplitWarps * 32) {
     const int r = i & 15, c = i >> 4;
@@ -758,6 +764,15 @@ void launch(void (*kernel)(const Params), dim3 grid, dim3 block, cudaStream_t st
 template <class T>
 const T* ptr(const torch::Tensor& t) { return reinterpret_cast<const T*>(t.data_ptr()); }
 
+// The shared expert's width these weights hold (shared up [S, kH/2]), one of SHARED_WIDTHS.
+int shared_width(const std::vector<torch::Tensor>& w) {
+  const int s = static_cast<int>(w[6].numel() * 2 / kH);
+#define IS(v) || s == v
+  TORCH_CHECK(false SHARED_WIDTHS(IS), "shared expert width ", s, ": not one the kernels are built for");
+#undef IS
+  return s;
+}
+
 Params make_params(const torch::Tensor& x, const std::vector<torch::Tensor>& w, int M) {
   // w: wr, fc2, w1, s1, w2, s2, wsu, ssu, wsd, ssd, alpha1, alpha2, gs1, gs2, alpha_su, alpha_sd, gs_su, gs_sd, counters
   TORCH_CHECK(w.size() == 19, "weights: 19 tensors");
@@ -769,13 +784,15 @@ Params make_params(const torch::Tensor& x, const std::vector<torch::Tensor>& w, 
   const bool experts = w[2].numel() > 0;
   TORCH_CHECK(!experts || (w[2].numel() == static_cast<int64_t>(kE) * kI * kL / 2 && w[4].numel() == static_cast<int64_t>(kE) * kL * kI / 2), "expert weights");
   TORCH_CHECK(!experts || (w[3].nbytes() == static_cast<size_t>(kE) * kI * kL / 16 && w[5].nbytes() == static_cast<size_t>(kE) * kL * kI / 16), "expert scales");
-  TORCH_CHECK(w[6].numel() == static_cast<int64_t>(kS) * kH / 2 && w[8].numel() == static_cast<int64_t>(kH) * kS / 2, "shared weights");
-  TORCH_CHECK(w[7].nbytes() == static_cast<size_t>(kS) * kH / 16 && w[9].nbytes() == static_cast<size_t>(kH) * kS / 16, "shared scales");
+  const int S = shared_width(w);
+  TORCH_CHECK(w[8].numel() == static_cast<int64_t>(kH) * S / 2, "shared weights");
+  TORCH_CHECK(w[7].nbytes() == static_cast<size_t>(S) * kH / 16 && w[9].nbytes() == static_cast<size_t>(kH) * S / 16, "shared scales");
   for (int i = 10; i < 18; ++i) TORCH_CHECK(w[i].dtype() == at::kFloat && w[i].is_contiguous(), "scales: fp32");
   TORCH_CHECK(w[18].dtype() == at::kInt && w[18].numel() > kRouteCounter, "counters");
   Params p{};
   p.x = ptr<__nv_bfloat16>(x);
-  p.up_shared = kUpShared;
+  p.up_shared = S / kBlockRows;
+  p.shared = S;
   p.wr = ptr<__nv_bfloat16>(w[0]);
   p.fc2 = ptr<__nv_bfloat16>(w[1]);
   p.w1 = ptr<uint8_t>(w[2]);
@@ -854,12 +871,28 @@ void check_ids(const torch::Tensor& ids, const torch::Tensor& wts, int M) {
   TORCH_CHECK(wts.dtype() == at::kFloat && wts.is_contiguous() && wts.sizes() == ids.sizes(), "weights: fp32 like ids");
 }
 
+using Kernel = void (*)(const Params);
+
+Kernel up_for(int s) {
+#define PICK(v) if (s == v) return up_kernel<v>;
+  SHARED_WIDTHS(PICK)
+#undef PICK
+  TORCH_CHECK(false, "shared width");
+}
+
+Kernel out_for(int s) {
+#define PICK(v) if (s == v) return out_kernel<v>;
+  SHARED_WIDTHS(PICK)
+#undef PICK
+  TORCH_CHECK(false, "shared width");
+}
+
 // up, down and out after the plan.
 void launch_rest(const Params& p, cudaStream_t stream) {
   const int slots = std::max(1, std::min(p.M * p.topk, kE));
-  launch(up_kernel, p.up_shared + (kI / kBlockRows) * slots, kWarps * 32, stream, p);
+  launch(up_for(p.shared), p.up_shared + (kI / kBlockRows) * slots, kWarps * 32, stream, p);
   launch(down_kernel, dim3(kL / kBlockRows, slots), kWarps * 32, stream, p);
-  launch(out_kernel, kH / 16, kSplitWarps * 32, stream, p);
+  launch(out_for(p.shared), kH / 16, kSplitWarps * 32, stream, p);
 }
 
 }  // namespace
@@ -928,7 +961,7 @@ void shared_up(torch::Tensor x, torch::Tensor ws, std::vector<torch::Tensor> w) 
   Params p = make_params(x, w, M);
   bind(p, ws, M);
   p.topk = 1;
-  launch(up_kernel, kUpShared, kWarps * 32, c10::cuda::getCurrentCUDAStream(), p);
+  launch(up_for(p.shared), p.up_shared, kWarps * 32, c10::cuda::getCurrentCUDAStream(), p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -942,7 +975,7 @@ torch::Tensor out(torch::Tensor x, torch::Tensor ws, torch::Tensor routed, std::
   p.topk = 1;
   auto o = torch::empty({M, kH}, x.options());
   p.out = reinterpret_cast<__nv_bfloat16*>(o.data_ptr());
-  launch(out_kernel, kH / 16, kSplitWarps * 32, c10::cuda::getCurrentCUDAStream(), p);
+  launch(out_for(p.shared), kH / 16, kSplitWarps * 32, c10::cuda::getCurrentCUDAStream(), p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return o;
 }

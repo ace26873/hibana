@@ -1,4 +1,4 @@
-# Tensor parallel: the 27B, Flash-Next and Qwen4 on 2 or 4 Sparks
+# Tensor parallel: the 27B, Flash-Next, Qwen4 and Nemotron on 2 or 4 Sparks
 
 ```bash
 uv run hibana serve 27b --tp 2         # rank 0 here (http://127.0.0.1:30001), rank 1 on the peer; --exact, --throughput
@@ -6,6 +6,7 @@ uv run hibana serve flashnext --tp 2   # Flash-Next the same way (http://127.0.0
 uv run hibana serve flashnext --tp 4   # four Sparks (HIBANA_TP_PEERS="host1,host2,host3", or user@host per peer)
 uv run hibana serve 27b --tp 4         # 27B on four Sparks the same way
 uv run hibana serve qwen4 --tp 4       # Qwen4 the same way (its DFlash2 drafter in exact and fast, MTP in throughput)
+uv run hibana serve nemotron --tp 4    # Nemotron Super in fast or throughput (its 3-bit experts split by expert)
 uv run hibana status                   # chat, launch and verify work as on one Spark; --detach and stop too
 uv run hibana dev tp-comm --tp 4       # the RDMA all-reduce/all-gather against NCCL across 2 or 4 Sparks (--tp 2 default)
 uv run hibana dev tp-draft-head --tp 4 # the vocabulary-parallel draft head against the whole-vocabulary one
@@ -149,9 +150,32 @@ rescore the shortlist, so every rank drafts the same global token ids, as it mus
 Four Sparks against one (`fast`, greedy, 512 tokens; 4-task quick suite, 80 items each, paired): 203 against 133
 tok/s for one request, 361 against 196 for four; 91.6% against 89.7% (p 0.26).
 
+## Nemotron
+
+Nemotron Super's blocks split as follows (`model/nemotron/`):
+
+- Mamba-2 by head: 64 or 32 of 128 heads per rank with their B/C groups (4 or 2 of 8), so the recurrence, the
+  causal convolution and the gated norm's groups of 1024 stay local; `in_proj` column-parallel over its z, x, B, C and
+  dt blocks, `out_proj` row-parallel.
+- Attention by head (16 or 8 of 32 query heads; its 2 KV heads one per rank at TP=2, replicated across rank pairs at TP=4).
+- The latent MoE: the router and `fc1_latent`/`fc2_latent` whole on every rank; the 3-bit routed experts split by
+  expert (256 or 128 of 512 per rank), so each rank's latent sum is partial and `fc2_latent` of it a partial output;
+  the shared expert split by column in whole 128-column chunks, as the small-call kernel (`csrc/nemotron_moe.cu`)
+  steps through it: 2688 each at TP=2, 1408, 1408, 1280 and 1280 at TP=4 (`sharding.ChunkColumnParallel`). One
+  all-reduce per block.
+- The MTP head whole on every rank (every expert), drafting through the vocabulary-parallel head.
+
+A rank holds 16.6 GiB of weights at TP=4 (10.7 GiB of experts) and decode reads 2.13 GB a token, against 5.94 on one
+Spark. The 3-bit copy of a rank's Mamba `in_proj` (4640 rows at TP=4) is padded to whole 128-row blocks
+(`w3.pad_rows`). Four Sparks against one (`fast`, greedy, 512 tokens; 4-task quick suite, 80 items each, paired): 205
+against 101 tok/s for one request, 324 against 167 for four; 90.9% against 88.8% (p 0.21).
+
+`exact` serves on one Spark: its NVFP4 experts (the small-call kernel and b12x) are not split.
+
 ## Limits
 
-- The 27B with DFlash2, not MTP; Flash-Next with MTP (its DFlash2 serves on one Spark); Qwen4 with either. A reduced
+- The 27B with DFlash2, not MTP; Flash-Next with MTP (its DFlash2 serves on one Spark); Qwen4 with either;
+  Nemotron in `fast` and `throughput` (its `exact` serves on one Spark); Bolt and Inkling on one Spark. A reduced
   draft vocabulary (`HIBANA_DRAFT_VOCAB`) is not served tensor-parallel.
 - A `--draft DIR` checkpoint is copied to the peer at the same path before the pair starts.
 - Pool sizes, admission's memory floor and every scheduler step are collectives across the ranks: call the executor
