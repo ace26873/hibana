@@ -181,6 +181,7 @@ Not sure which to pick? Side by side:
 | `hibana serve <model> --detach` | The same as a background service; `hibana stop`, `hibana logs -f` |
 | `hibana serve <model> --exact` | The model's own outputs, for benchmarks (the default `fast` profile is faster and slightly lossy; also `--throughput`) |
 | `hibana serve <model> --tp 2` | The Qwen models on two Sparks linked by their ConnectX ports ([tensor parallel](docs/tensor-parallel.md)) |
+| `hibana serve <model> --dp N` | A copy of any model on each of N Sparks behind one endpoint ([data parallel](docs/data-parallel.md)) |
 | `hibana status` | What is serving, with which settings |
 | `hibana cache` | What is cached on the GPU and on the SSD tier (`$HIBANA_RESULTS/ssd/<target>`, up to `HIBANA_SSD_GIB`) |
 | `hibana chat`, `hibana launch claude\|opencode\|aider\|show` | Use the serving model |

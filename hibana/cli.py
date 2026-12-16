@@ -7,6 +7,7 @@
     hibana serve inkling             # Inkling-2-Mini (26B-A3.4B, looped) on :30007, one Spark
     hibana serve qwen4               # Qwen4-35B-A3B on :30008, one Spark
     hibana serve 27b --tp 2          # tensor-parallel on two DGX Sparks
+    hibana serve bolt --dp 4         # a copy on each of four DGX Sparks behind one endpoint
     hibana chat                      # chat with whichever target is serving
     hibana launch claude             # Claude Code (or opencode, aider) set up for the serving target
     hibana status | stop | logs
@@ -188,6 +189,7 @@ def build_parser() -> argparse.ArgumentParser:
         g.add_argument(f"--{name}", dest="profile", action="store_const", const=name, help=PROFILE_HELP[name])
     p.add_argument("-d", "--detach", action="store_true", help="run as a user systemd service (hibana stop | status | logs)")
     p.add_argument("--tp", type=int, choices=(1, 2, 4), default=1, help="2 or 4: tensor-parallel on 2 or 4 DGX Sparks (docs/tensor-parallel.md)")
+    p.add_argument("--dp", type=int, default=1, help="N: data parallel, a copy on each of N DGX Sparks behind one endpoint (docs/data-parallel.md)")
     p.add_argument("--port", type=int, default=None, help="default: 30001 for the 27B, 30004 for Flash-Next, 30005 for Nemotron Super, 30006 for Bolt, 30007 for Inkling")
     p.add_argument("--host", default=None, help="default: 127.0.0.1")
     p.add_argument("--context-length", type=int, default=None, help="largest prompt plus output per request (default 262144)")
