@@ -264,7 +264,7 @@ class SpecDecoder:
     def _cost_identity(self, context: int) -> dict:
         """What the verify graphs' times depend on beyond the build (startup_cache.build_identity): the target and its
         weights (the executor's cache identity, tensor-parallel rank included), the proposer's features and depth and
-        whether its far pages are on (they change the verify graphs, and turn on from more than the settings: the SSD
+        whether HiDraft is on (it changes the verify graphs, and turn on from more than the settings: the SSD
         directory's filesystem), the state strategy, the graphs' shapes, the timed context and the settings."""
         req = self.proposer.requirements
         ragged = self.ragged_graphs
@@ -522,7 +522,7 @@ class SpecDecoder:
                 # (and the masked logits for the relaxed rule). Sampled batches read the masked logits themselves.
                 z_flat.copy_(logits.argmax(-1))
             early = getattr(self.proposer, "pick_during_verify", None)
-            if early is not None:  # DFlash2 far pages: pick while the launched forward's later layers still run
+            if early is not None:  # HiDraft: pick while the launched forward's later layers still run
                 early(batch.requests, batch.kv_pages, layers, s_len, self.waiting)
             accept = getattr(graphs, "accept", None)
             if accept is not None and self.device_accept and (accept.eligible_sampled(batch.requests, batch.proposal) if batch.sampled
