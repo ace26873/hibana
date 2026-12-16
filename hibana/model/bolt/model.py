@@ -43,7 +43,7 @@ class BoltMoe:
         self.fc1 = PackedLinear.load(w, [f"{prefix}.fc1_latent_proj"], device)
         self.fc2 = PackedLinear.load(w, [f"{prefix}.fc2_latent_proj"], device)
         split = get_tp_info().size > 1
-        shared = w.get(f"{prefix}.shared_experts.up_proj.weight").shape[0]
+        shared = BOLT.shared_intermediate
         up, down = (ChunkColumnParallel(shared, 256), ChunkRowParallel(shared, 256)) if split else (REPLICATED, REPLICATED)
         self.shared_up = PackedLinear.load(w, [f"{prefix}.shared_experts.up_proj"], device, up)
         self.shared_down = PackedLinear.load(w, [f"{prefix}.shared_experts.down_proj"], device, down)
@@ -79,10 +79,6 @@ class BoltMoe:
         """Resident bytes of this rank's experts."""
         packed = self.iq2 if self.iq2 is not None else self.b12x
         return packed.bytes if packed is not None else self.w1.numel() + self.w2.numel()
-
-    @property
-    def local_experts(self) -> int:
-        return self.hi - self.lo
 
     @property
     def bytes(self):
@@ -228,7 +224,7 @@ class Bolt(Nemotron):
         moes = [layer.mixer for layer in self.layers if layer.kind == "moe"]
         self.stream_bytes = (sum(layer.bytes for layer in self.layers) + self.final_norm.bytes + self.lm_head.bytes
                              + self.embed[0].numel() * self.embed.element_size() - sum(m.expert_bytes for m in moes)
-                             + sum(m.expert_bytes * m.topk // m.local_experts for m in moes))
+                             + sum(m.expert_bytes * m.topk // m.experts for m in moes))
         if log:
             log(f"  Bolt loaded in {time.perf_counter() - started:.0f}s; {torch.cuda.memory_allocated() / 2**30:.2f} GiB CUDA allocated")
 
